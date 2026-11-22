@@ -65,6 +65,11 @@ const LISTENERS: &str = "qseecomd";
 const LISTENERS_READY: &str = "vendor.sys.listeners.registered";
 const OPENERS: [&str; 2] = ["ssgtzd", "hlosminkdaemon"];
 
+/// Trustonic MobiCore TEE daemon and the property it sets once ready for
+/// secure world calls (used on MediaTek platforms).
+const TRUSTONIC: &str = "mcDriverDaemon";
+const TRUSTONIC_READY: &str = "ro.vendor.trustonic.ready";
+
 /// The directory for hardware services of the older kind, by the name init
 /// knows it under, and the property it sets once it takes calls.
 const HARDWARE_DIRECTORY: &str = "hwservicemanager";
@@ -159,6 +164,9 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
         if let Some(program) = named(phone, opener)? {
             start(&mut out, started(phone, program, Ready::Nothing, Vec::new()));
         }
+    }
+    if let Some(mobicore) = named(phone, TRUSTONIC)? {
+        start(&mut out, started(phone, mobicore, Ready::Property(TRUSTONIC_READY), Vec::new()));
     }
 
     ensure!(described(phone, Kind::Aidl, KEYS).is_some(), "the phone describes no {KEYS}");
@@ -399,4 +407,100 @@ fn started(phone: &Phone, program: &Program, ready: Ready, registers: Vec<String
         capabilities: program.capabilities.clone().unwrap_or_default(),
     };
     Started { service, sockets: program.sockets.clone(), environment: program.environment.clone(), anew: false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phone::Partition;
+    use std::collections::HashMap;
+    use std::fs;
+
+    #[test]
+    fn trustonic_and_mediatek_steps_start_mobicore_before_keymint_gatekeeper_and_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let vendor = dir.path().join("vendor");
+        fs::create_dir_all(vendor.join("etc/init")).unwrap();
+        fs::create_dir_all(vendor.join("etc/vintf/manifest")).unwrap();
+        fs::create_dir_all(vendor.join("bin/hw")).unwrap();
+        for bin in [
+            "bin/mcDriverDaemon",
+            "bin/hw/android.hardware.security.keymint@3.0-service.trustonic",
+            "bin/hw/android.hardware.gatekeeper-service.trustonic",
+            "bin/hw/android.hardware.boot-service.mtk",
+        ] {
+            fs::write(vendor.join(bin), b"").unwrap();
+        }
+        fs::write(
+            vendor.join("etc/init/trustonic.rc"),
+            "service mobicore /vendor/bin/mcDriverDaemon --P1 /mnt/vendor/persist/mcRegistry\n    user system\n    group system\non init\n    start mobicore\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/init/keymint.rc"),
+            "service vendor.keymint-trustonic /vendor/bin/hw/android.hardware.security.keymint@3.0-service.trustonic\n    class early_hal\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/init/gatekeeper.rc"),
+            "service vendor.gatekeeper-trustonic /vendor/bin/hw/android.hardware.gatekeeper-service.trustonic\n    interface aidl android.hardware.gatekeeper.IGatekeeper/default\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/init/boot.rc"),
+            "service vendor.boot-default /vendor/bin/hw/android.hardware.boot-service.mtk\n    interface aidl android.hardware.boot.IBootControl/default\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/vintf/manifest/keymint.xml"),
+            "<manifest version=\"1.0\" type=\"device\">\
+                <hal format=\"aidl\"><name>android.hardware.security.keymint</name><fqname>IKeyMintDevice/default</fqname></hal>\
+                <hal format=\"aidl\"><name>android.hardware.security.secureclock</name><fqname>ISecureClock/default</fqname></hal>\
+                <hal format=\"aidl\"><name>android.hardware.security.sharedsecret</name><fqname>ISharedSecret/default</fqname></hal>\
+            </manifest>",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/vintf/manifest/gatekeeper.xml"),
+            "<manifest version=\"1.0\" type=\"device\"><hal format=\"aidl\"><name>android.hardware.gatekeeper</name><fqname>IGatekeeper/default</fqname></hal></manifest>",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("etc/vintf/manifest/boot.xml"),
+            "<manifest version=\"1.0\" type=\"device\"><hal format=\"aidl\"><name>android.hardware.boot</name><fqname>IBootControl/default</fqname></hal></manifest>",
+        )
+        .unwrap();
+
+        let partitions = vec![Partition { name: "vendor".into(), mounted: "/vendor".into(), at: vendor }];
+        let phone = Phone::read(partitions, HashMap::new(), None).unwrap();
+        let plan = steps(&phone).unwrap();
+        let paths: Vec<(&str, Option<&str>, Option<&str>)> = plan
+            .iter()
+            .map(|step| match step {
+                Step::Start(s) => (s.service.path.as_str(), s.service.ready_property.as_deref(), s.service.ready_service.as_deref()),
+                Step::ServeElements => ("(elements)", None, None),
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("/vendor/bin/mcDriverDaemon", Some("ro.vendor.trustonic.ready"), None),
+                (
+                    "/vendor/bin/hw/android.hardware.security.keymint@3.0-service.trustonic",
+                    None,
+                    Some("android.hardware.security.keymint.IKeyMintDevice/default"),
+                ),
+                (
+                    "/vendor/bin/hw/android.hardware.gatekeeper-service.trustonic",
+                    None,
+                    Some("android.hardware.gatekeeper.IGatekeeper/default"),
+                ),
+                (
+                    "/vendor/bin/hw/android.hardware.boot-service.mtk",
+                    None,
+                    Some("android.hardware.boot.IBootControl/default"),
+                ),
+            ]
+        );
+    }
 }

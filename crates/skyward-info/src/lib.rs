@@ -229,20 +229,32 @@ const BOOT_PROPS: &str = "ro.boot.";
 /// passes before it reads any of these, and a file may import another named
 /// after them, as Xiaomi's odm imports what each hardware version sets; so
 /// they come first here too, the same in a recovery as in the system.
+fn prop_sort_key(base: &str) -> (usize, usize, String) {
+    if let Some(pos) = PROP_ORDER.iter().position(|b| *b == base) {
+        return (0, pos, String::new());
+    }
+    let rank = usize::from(base == "my_manifest");
+    (1, rank, base.to_string())
+}
+
+fn prop_files(base: &str) -> &'static [&'static str] {
+    match base {
+        "system" => &["system/build.prop"],
+        "vendor" => &["default.prop", "build.prop"],
+        b if b.starts_with("my_") => &["etc/build.prop", "build.prop"],
+        _ => &["etc/build.prop"],
+    }
+}
+
 pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
     let base = |m: &skyward_vab::Mounted| -> String {
         m.partition.strip_suffix(slot.suffix()).expect("mounted partitions carry the slot suffix").to_string()
     };
     let mut parts = skyward_vab::mounted_partitions(slot)?;
-    parts.sort_by_key(|m| PROP_ORDER.iter().position(|b| *b == base(m)).unwrap_or(PROP_ORDER.len()));
+    parts.sort_by_key(|m| prop_sort_key(&base(m)));
     let mut props: HashMap<String, String> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
     for m in &parts {
-        let files: &[&str] = match base(m).as_str() {
-            "system" => &["system/build.prop"],
-            "vendor" => &["default.prop", "build.prop"],
-            _ => &["etc/build.prop"],
-        };
-        for f in files {
+        for f in prop_files(&base(m)) {
             let path = m.mount_point.join(f);
             match fs::metadata(&path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -514,5 +526,15 @@ mod tests {
         assert!(!said_online(Err(Error::from(ErrorKind::WouldBlock))).unwrap(), "Qualcomm's USB-C connector early in a boot");
         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
+    }
+
+    #[test]
+    fn coloros_my_partitions_order_my_manifest_last_and_read_root_build_prop() {
+        let mut names = ["my_manifest", "my_product", "vendor", "system", "my_stock"];
+        names.sort_by_key(|b| prop_sort_key(b));
+        assert_eq!(names, ["system", "vendor", "my_product", "my_stock", "my_manifest"]);
+        assert_eq!(prop_files("my_manifest"), ["etc/build.prop", "build.prop"]);
+        assert_eq!(prop_files("my_product"), ["etc/build.prop", "build.prop"]);
+        assert_eq!(prop_files("odm"), ["etc/build.prop"]);
     }
 }

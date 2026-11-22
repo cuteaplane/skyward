@@ -21,8 +21,9 @@ pub const BY_NAME: &str = "/dev/block/by-name";
 /// matching `ro.boot.*` properties; these files come from the kernel.
 pub fn boot_param(key: &str) -> Result<Option<String>> {
     for src in ["/proc/bootconfig", "/proc/cmdline"] {
-        match fs::read_to_string(src) {
-            Ok(s) => {
+        match fs::read(src) {
+            Ok(bytes) => {
+                let s = String::from_utf8_lossy(&bytes);
                 if let Some(v) = find_kv(&s, key) {
                     return Ok(Some(v));
                 }
@@ -154,5 +155,12 @@ mod tests {
     fn parses_slot_from_bootconfig() {
         let line = "androidboot.slot_suffix = \"_a\"\nandroidboot.force_normal_boot = \"1\"";
         assert_eq!(find_kv(line, "androidboot.slot_suffix").as_deref(), Some("_a"));
+    }
+
+    #[test]
+    fn parses_slot_from_lossy_cmdline_with_non_utf8_bytes() {
+        let raw = b"console=ttynull stage \x02 count \x01 history \xab oplusboot.mode=recovery androidboot.slot_suffix=_b\n";
+        let s = String::from_utf8_lossy(raw);
+        assert_eq!(find_kv(&s, "androidboot.slot_suffix").as_deref(), Some("_b"));
     }
 }

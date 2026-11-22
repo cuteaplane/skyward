@@ -497,6 +497,14 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_bytes_on_cmdline_do_not_break_module_options() {
+        let cmdline = String::from_utf8_lossy(b"oplus_bsp_tp_custom.dsi_display0=x25n11 stage \x02 count \x01 history \xab oplusboot.mode=recovery\n");
+        let options = cmdline_options(&cmdline);
+        assert_eq!(options[0], ("oplus_bsp_tp_custom".to_string(), "dsi_display0=x25n11".to_string()));
+        assert!(!options.iter().any(|(m, _)| m == "stage" || m == "history"));
+    }
+
+    #[test]
     fn the_module_files_are_read_as_libmodprobe_reads_them() {
         let dir = tempfile::tempdir().unwrap();
         let base = folder(dir.path());

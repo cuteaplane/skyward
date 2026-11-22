@@ -1297,6 +1297,12 @@ pub fn wlan_value(l: Lang, w: &Wlan) -> &str {
     }
 }
 
+/// What the home page says beside its WLAN entry when this start cannot
+/// bring the WLAN up and a restart through a normal boot is offered.
+pub fn wlan_handoff(l: Lang) -> &'static str {
+    l.pick(["需重启启用", "需重啟啟用", "Restart required"])
+}
+
 /// How joining the network chosen goes, under its name; joined, how far it
 /// reaches, as the system's WLAN page says it.
 pub fn joining(l: Lang, stage: &WlanStage) -> &'static str {

@@ -92,6 +92,16 @@ enum Section {
 /// not bear on how a recovery starts the program are passed over, as are
 /// sections of kinds other than the three read here.
 pub fn read(text: &str) -> Result<Script> {
+    parse(text, true)
+}
+
+/// Read a script permissively, as AOSP's `init` continues past malformed
+/// top-level lines (such as C-style comment banners) or non-fatal script errors.
+pub fn read_lenient(text: &str) -> Result<Script> {
+    parse(text, false)
+}
+
+fn parse(text: &str, strict: bool) -> Result<Script> {
     let mut script = Script::default();
     let mut section = Section::None;
     for (number, words) in lines(text)? {
@@ -117,7 +127,8 @@ pub fn read(text: &str) -> Result<Script> {
                     option(program, &words).with_context(|| format!("line {number}, of the service {}", program.name))?;
                 }
                 Section::Action => script.actions.last_mut().expect("an on section has begun").commands.push(words),
-                Section::None => bail!("line {number}: {first} begins no section, and no section has begun"),
+                Section::None if strict => bail!("line {number}: {first} begins no section, and no section has begun"),
+                Section::None => {}
             },
         }
     }
@@ -400,5 +411,15 @@ mod tests {
         assert!(read("service a\n").is_err(), "a service without its program");
         assert!(read("service a /a\n    user\n").is_err(), "a user line that names none");
         assert!(read("service a /a\n    setenv \"A\n").is_err(), "a quote left open");
+    }
+
+    #[test]
+    fn lenient_reading_skips_top_level_comment_banners() {
+        let raw = "/********\n * OPLUS banner\n ********/\n\nservice occe_create /odm/bin/occe_create\n    class main\n    oneshot\n";
+        assert!(read(raw).is_err());
+        let script = read_lenient(raw).unwrap();
+        assert_eq!(script.programs.len(), 1);
+        assert_eq!(script.programs[0].name, "occe_create");
+        assert!(script.programs[0].oneshot);
     }
 }

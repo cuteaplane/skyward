@@ -2,13 +2,33 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
-use crate::parcel::Parcel;
+use crate::parcel::{Parcel, RECOVERY_HEADER, SYSTEM_HEADER};
 #[cfg(target_os = "android")]
 use crate::status;
 use anyhow::{Context, Result};
 
 /// The directory every program registers with and looks things up in.
 const DIRECTORY: &str = "android.os.IServiceManager";
+
+/// Probe which libbinder call header mark (`RECO` or `SYST`) the running
+/// service directory accepts. Returns `None` if the directory is unreachable.
+#[cfg(target_os = "android")]
+pub(crate) fn probe_header(binder: &crate::driver::Binder) -> Option<i32> {
+    let code = methods().ok()?.check_service;
+    let dir = binder.directory().ok()?;
+    let try_mark = |mark: i32| {
+        let mut call = Parcel::call_with_header(DIRECTORY, mark);
+        call.string(DIRECTORY);
+        dir.transact(code, &call)
+    };
+    match try_mark(RECOVERY_HEADER) {
+        Ok(_) => Some(RECOVERY_HEADER),
+        Err(e) if e.downcast_ref::<crate::DriverError>() == Some(&crate::DriverError(crate::BAD_TYPE)) => {
+            try_mark(SYSTEM_HEADER).ok().map(|_| SYSTEM_HEADER)
+        }
+        Err(_) => None,
+    }
+}
 
 /// What the directory numbers the methods it is asked by here. It numbers
 /// its methods in the order its interface declares them, and Android 16
@@ -171,5 +191,12 @@ mod tests {
         assert_eq!(methods_of(35), methods_of(33));
         assert_eq!(methods_of(36), Methods { check_service: 3, add_service: 5, list_services: 6, is_declared: 9 }, "the 17 Ultra's recovery");
         assert_eq!(methods_of(37), methods_of(36));
+    }
+
+    #[test]
+    fn bad_type_driver_error_matches_android_status() {
+        assert_eq!(crate::BAD_TYPE, -2_147_483_647);
+        let err = crate::DriverError(crate::BAD_TYPE);
+        assert_eq!(err.to_string(), "the call failed in the driver with error -2147483647");
     }
 }

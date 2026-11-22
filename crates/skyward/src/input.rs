@@ -66,6 +66,20 @@ fn slot0_value(dev: &RawDevice, axis: AbsoluteAxisCode, slots: usize) -> io::Res
     Ok(buf[1])
 }
 
+/// Map raw touch controller coordinates (`x_range`, `y_range`) into native display
+/// pixel coordinates `(w, h)` with a clockwise `rotation` in degrees (0, 90, 180, 270).
+fn map_point(raw: (i32, i32), x_range: (i32, i32), y_range: (i32, i32), w: f32, h: f32, rotation: u16) -> (f32, f32) {
+    let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
+    let nx = (raw.0 - x_range.0) as f32 / span(x_range);
+    let ny = (raw.1 - y_range.0) as f32 / span(y_range);
+    match rotation {
+        90 => ((1.0 - ny) * w, nx * h),
+        180 => ((1.0 - nx) * w, (1.0 - ny) * h),
+        270 => (ny * w, (1.0 - nx) * h),
+        _ => (nx * w, ny * h),
+    }
+}
+
 /// The direct-touch panel. Only the first finger is followed (multitouch
 /// protocol B, slot 0).
 struct Panel {
@@ -130,7 +144,7 @@ impl Panel {
         Ok(())
     }
 
-    fn read(&mut self, w: f32, h: f32, out: &mut Vec<Event>) -> io::Result<()> {
+    fn read(&mut self, w: f32, h: f32, rotation: u16, out: &mut Vec<Event>) -> io::Result<()> {
         let events: Vec<InputEvent> = match self.dev.fetch_events() {
             Ok(events) => events.collect(),
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -146,9 +160,7 @@ impl Panel {
                     }
                     let time = e.as_ref().time;
                     let at = time.tv_sec as u64 * 1000 + time.tv_usec as u64 / 1000;
-                    let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
-                    let x = (self.raw.0 - self.x_range.0) as f32 / span(self.x_range) * w;
-                    let y = (self.raw.1 - self.y_range.0) as f32 / span(self.y_range) * h;
+                    let (x, y) = map_point(self.raw, self.x_range, self.y_range, w, h, rotation);
                     match (self.was_down, self.down) {
                         (false, true) => out.push(Event::Touch(Touch::Down(x, y), at)),
                         (true, true) if self.moved => out.push(Event::Touch(Touch::Move(x, y), at)),
@@ -191,10 +203,11 @@ pub struct Inputs {
     touch_writes: Vec<Write>,
     w: f32,
     h: f32,
+    rotation: u16,
 }
 
 impl Inputs {
-    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
+    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>, rotation: u16) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error()).context("create inotify instance");
@@ -217,6 +230,7 @@ impl Inputs {
             touch_writes,
             w: w as f32,
             h: h as f32,
+            rotation,
         };
         inputs.scan()?;
         if inputs.panel.is_none() {
@@ -292,7 +306,7 @@ impl Inputs {
         }
         let mut out = Vec::new();
         if let Some(panel) = &mut self.panel {
-            match panel.read(self.w, self.h, &mut out) {
+            match panel.read(self.w, self.h, self.rotation, &mut out) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
                     eprintln!("input {}: removed", panel.path.display());

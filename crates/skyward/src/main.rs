@@ -43,6 +43,8 @@ mod ui;
 mod updates;
 #[cfg(any(target_os = "android", test))]
 mod waveform;
+#[cfg(any(target_os = "android", test))]
+mod wireless;
 #[cfg(target_os = "android")]
 mod wipe;
 #[cfg(target_os = "android")]
@@ -253,10 +255,14 @@ fn main() -> Result<()> {
             skyward_sys::power(p)
         }
         Cmd::Bcb => {
-            let b = bcb::read(&bcb::misc())?;
+            let misc = bcb::misc();
+            let b = bcb::read(&misc)?;
             println!("command = {:?}", b.command);
             println!("args    = {:?}", b.args);
             println!("request = {:?}", b.request());
+            let s = skyward_sys::handoff::standing(&misc)?;
+            let at = |at: Option<u64>| at.map_or_else(|| "none".to_string(), |at| format!("0x{at:x}"));
+            println!("misc    = {} bytes; handoff flag {}; clear place {}", s.len, at(s.flag), at(s.clear));
             Ok(())
         }
         #[cfg(target_os = "android")]

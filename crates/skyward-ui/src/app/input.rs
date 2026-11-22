@@ -4,7 +4,7 @@
 use super::*;
 
 impl App {
-    pub fn touch(&mut self, ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
+    pub fn touch(&mut self, mut ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
         // A finger on the dark panel lights nothing, as on the phone's own
         // system, where the power key lights it.
         if !self.display_on {
@@ -38,6 +38,32 @@ impl App {
             self.end_turn();
         }
         self.stir(now);
+        let split = self.split_active();
+        let sidebar_w = if split { self.tablet.as_ref().expect("split active").sidebar_w as f32 } else { 0.0 };
+        if split && !matches!(self.drag, Drag::Edge { .. }) {
+            match ev {
+                Touch::Down(x, y) => {
+                    if x < sidebar_w {
+                        self.tablet.as_mut().expect("split active").touch_sidebar = true;
+                        return self.touch_sidebar(Touch::Down(x, y), now);
+                    }
+                    self.tablet.as_mut().expect("split active").touch_sidebar = false;
+                    ev = Touch::Down(x - sidebar_w, y);
+                }
+                Touch::Move(x, y) => {
+                    if self.tablet.as_ref().expect("split active").touch_sidebar {
+                        return self.touch_sidebar(Touch::Move(x, y), now);
+                    }
+                    ev = Touch::Move(x - sidebar_w, y);
+                }
+                Touch::Up => {
+                    if self.tablet.as_ref().expect("split active").touch_sidebar {
+                        self.tablet.as_mut().expect("split active").touch_sidebar = false;
+                        return self.touch_sidebar(Touch::Up, now);
+                    }
+                }
+            }
+        }
         let t = self.theme();
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
@@ -48,7 +74,7 @@ impl App {
             Touch::Down(x, y) => {
                 self.tracker.clear();
                 self.tracker.add(now, y);
-                let side = if x < edge {
+                let side = if !split && x < edge {
                     Some(true)
                 } else if x > m.w as f32 - edge {
                     Some(false)
@@ -57,7 +83,7 @@ impl App {
                 };
                 // The first page has nothing to go back to: its edges are
                 // like the rest of it.
-                let at_edge = side.filter(|_| self.stack.len() > 1);
+                let at_edge = side.filter(|_| self.can_edge_back());
                 // A swipe in from an edge goes back over whatever the page is
                 // doing: a finger landing there leaves a gliding or springing
                 // page alone until it drags the page, and presses nothing.
@@ -142,7 +168,7 @@ impl App {
                     self.drag = match at_edge {
                         Some(from_left) if dx.abs() > slop && dx.abs() > dy.abs() => {
                             self.dirty = true;
-                            Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
+                            Drag::Edge { start: x0 + sidebar_w, from_left, armed: false, x: x + sidebar_w, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));

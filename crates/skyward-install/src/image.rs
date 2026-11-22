@@ -147,20 +147,9 @@ pub fn is_skyward<R: Read + Seek>(file: &mut R) -> Result<bool> {
     Ok(device_config(file)?.is_some())
 }
 
-/// The device configuration a Skyward recovery carries in its ramdisk;
-/// none when `file` is no Skyward recovery.
-pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
-    let mut head = Vec::with_capacity(4096);
-    file.take(4096).read_to_end(&mut head).context("read the image's first bytes")?;
-    if !head.starts_with(BOOT_MAGIC) {
-        return Ok(None);
-    }
-    let header = Header::parse(&mut Cursor::new(&head)).context("read the boot image header")?;
-    if header.ramdisk_size() == 0 {
-        return Ok(None);
-    }
-    file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
-    let mut ramdisk = BufReader::new(file.take(u64::from(header.ramdisk_size())));
+/// Read `skyward_config::ramdisk::CONFIG` from a compressed ramdisk stream,
+/// returning `None` if it does not hold a known ramdisk framing or lacks the config.
+fn config_in_ramdisk<R: Read>(mut ramdisk: BufReader<R>) -> Result<Option<Vec<u8>>> {
     let start = ramdisk.fill_buf().context("read the ramdisk's first bytes")?;
     if ![LZ4_LEGACY, LZ4_FRAME, GZIP, NEWC].iter().any(|magic| start.starts_with(magic)) {
         return Ok(None);
@@ -171,6 +160,47 @@ pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
         Ok(config)
     };
     find(ramdisk, |name| name == skyward_config::ramdisk::CONFIG, read).context("read the ramdisk")
+}
+
+/// The device configuration a Skyward recovery carries in its ramdisk;
+/// none when `file` is no Skyward recovery.
+pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
+    let mut head = Vec::with_capacity(4096);
+    file.take(4096).read_to_end(&mut head).context("read the image's first bytes")?;
+    if head.starts_with(BOOT_MAGIC) {
+        let header = Header::parse(&mut Cursor::new(&head)).context("read the boot image header")?;
+        if header.ramdisk_size() == 0 {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
+        return config_in_ramdisk(BufReader::new(file.take(u64::from(header.ramdisk_size()))));
+    }
+    if head.starts_with(VENDOR_BOOT_MAGIC) {
+        let header = VendorHeader::read(&mut Cursor::new(&head)).context("read the vendor boot image header")?;
+        let Some(v4) = &header.v4 else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(header.ramdisk_table_position() as u64)).context("seek to the vendor ramdisk table")?;
+        let mut table = vec![0u8; v4.vendor_ramdisk_table_size as usize];
+        file.read_exact(&mut table).context("read the vendor ramdisk table")?;
+        let Some((size, offset)) = skyward_bootimg::find_recovery_entry(
+            &table,
+            v4.vendor_ramdisk_table_entry_num,
+            v4.vendor_ramdisk_table_entry_size,
+        )?
+        else {
+            return Ok(None);
+        };
+        if size == 0 {
+            return Ok(None);
+        }
+        let pos = (header.ramdisk_position() as u64)
+            .checked_add(u64::from(offset))
+            .context("vendor recovery ramdisk offset overflows")?;
+        file.seek(SeekFrom::Start(pos)).context("seek to the recovery ramdisk fragment")?;
+        return config_in_ramdisk(BufReader::new(file.take(u64::from(size))));
+    }
+    Ok(None)
 }
 
 /// The partition `name` of `slot` among the links in `dir`.
@@ -322,14 +352,64 @@ pub(crate) mod samples {
         }
         boot_image(0, &lz4_legacy(&cpio::newc::trailer(out).unwrap()))
     }
+
+    /// A minimal v4 `vendor_boot` image containing a platform fragment and a
+    /// recovery fragment, reusing a recovery ramdisk built with [`boot_image`].
+    pub fn vendor_boot_with(platform: &[u8], recovery_ramdisk: &[u8], dtb: &[u8]) -> Vec<u8> {
+        use abootimg_oxide::binrw::BinWrite;
+        use abootimg_oxide::VendorHeaderV4;
+        use skyward_bootimg::VendorBootImage;
+
+        let entry_size = 108usize;
+        let plat_len = platform.len() as u32;
+        let rec_len = recovery_ramdisk.len() as u32;
+        let header = VendorHeader {
+            page_size: 4096,
+            kernel_addr: 0,
+            ramdisk_addr: 0,
+            vendor_ramdisk_size: plat_len + rec_len,
+            cmdline: Box::new([0; 2048]),
+            tags_addr: 0,
+            board_name: [0; 16],
+            dtb_size: dtb.len() as u32,
+            dtb_addr: 0,
+            v4: Some(VendorHeaderV4 {
+                vendor_ramdisk_table_size: (2 * entry_size) as u32,
+                vendor_ramdisk_table_entry_num: 2,
+                vendor_ramdisk_table_entry_size: entry_size as u32,
+                bootconfig_size: 0,
+            }),
+        };
+        let mut table = Vec::with_capacity(2 * entry_size);
+        for (rtype, name, size, off) in [(1u32, &b""[..], plat_len, 0u32), (skyward_bootimg::RAMDISK_TYPE_RECOVERY, b"recovery", rec_len, plat_len)] {
+            let mut e = vec![0u8; entry_size];
+            e[0..4].copy_from_slice(&size.to_le_bytes());
+            e[4..8].copy_from_slice(&off.to_le_bytes());
+            e[8..12].copy_from_slice(&rtype.to_le_bytes());
+            e[12..12 + name.len()].copy_from_slice(name);
+            table.extend_from_slice(&e);
+        }
+        let mut raw = Vec::new();
+        header.write(&mut Cursor::new(&mut raw)).unwrap();
+        raw.resize(raw.len().div_ceil(4096) * 4096, 0);
+        raw.extend_from_slice(platform);
+        raw.extend_from_slice(recovery_ramdisk);
+        raw.resize(raw.len().div_ceil(4096) * 4096, 0);
+        raw.extend_from_slice(dtb);
+        raw.resize(raw.len().div_ceil(4096) * 4096, 0);
+        raw.extend_from_slice(&table);
+        raw.resize(raw.len().div_ceil(4096) * 4096, 0);
+        VendorBootImage::parse(&raw).unwrap().to_bytes().unwrap()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::samples::{archive, boot_image, lz4_legacy, recovery, skyward_for};
+    use super::samples::{archive, boot_image, lz4_legacy, recovery, skyward_for, vendor_boot_with};
     use super::*;
     use abootimg_oxide::binrw::BinWrite;
     use abootimg_oxide::VendorHeaderV4;
+    use skyward_bootimg::BootImage;
 
     fn gzip(data: &[u8]) -> Vec<u8> {
         let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -379,6 +459,19 @@ mod tests {
         assert_eq!(config, b"[device]\ncodename = \"ishtar\"\n");
         assert!(is_skyward(&mut Cursor::new(skyward_for("ishtar"))).unwrap());
         assert_eq!(device_config(&mut Cursor::new(recovery(false))).unwrap(), None);
+    }
+
+    #[test]
+    fn vendor_boot_carries_its_device_configuration_in_recovery_fragment() {
+        let skyward_frag = BootImage::parse(&skyward_for("opd2501")).unwrap().ramdisk;
+        let stock_frag = BootImage::parse(&recovery(false)).unwrap().ramdisk;
+        let vboot_skyward = vendor_boot_with(b"plat-data", &skyward_frag, b"dtb-data");
+        let vboot_stock = vendor_boot_with(b"plat-data", &stock_frag, b"dtb-data");
+
+        assert!(is_skyward(&mut Cursor::new(&vboot_skyward)).unwrap());
+        assert_eq!(device_config(&mut Cursor::new(&vboot_skyward)).unwrap().as_deref(), Some(&b"[device]\ncodename = \"opd2501\"\n"[..]));
+        assert!(!is_skyward(&mut Cursor::new(&vboot_stock)).unwrap());
+        assert_eq!(device_config(&mut Cursor::new(&vboot_stock)).unwrap(), None);
     }
 
     #[test]

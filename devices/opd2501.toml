@@ -1,0 +1,80 @@
+[device]
+codename = "opd2501"
+brand = "OPPO"
+model = "OPPO Pad Air 5"
+ab = true
+soc = { hans = "天玑 7300-Ultra", hant = "天璣 7300-Ultra", en = "MediaTek Dimensity 7300-Ultra" }
+os_version_prop = "ro.build.display.id"
+
+[display]
+width = 1980
+height = 2800
+density = 360
+diagonal = 12.1
+# ro.oplus.display.rc.size = 65,65,65,65
+corner_radius = 65
+
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+# Recovery ramdisk first-stage modules.load.recovery already loads display,
+# Novatek nt36536 touch, Trustonic TEE, UFS, keypad, and USB modules.
+load = []
+
+# Keep persist mounted at /mnt/vendor/persist so Trustonic mcDriverDaemon can
+# reach /mnt/vendor/persist/mcRegistry.
+[partitions]
+mounted = ["persist"]
+
+# MediaTek NVRAM/protect/proinfo and persist partitions holding calibration,
+# device identity, and TEE registry.
+[backup]
+efs = ["nvram", "nvdata", "nvcfg", "protect1", "protect2", "proinfo", "persist"]
+data_skipped = [
+    "vendor/mcRegistry",
+    "vendor/thh",
+    "vendor/tzstorage",
+    "vendor/key_provisioning",
+    "vendor/fingerprint",
+    "vendor_de/*/fpdata",
+]
+
+# Panel scans natively at 2800x1980 landscape while the Novatek touch IC
+# reports portrait 0..19799 x 0..27999 (matching persist.sys.recovery.input.rotation=ORIENTATION_270).
+[touch]
+rotation = 270
+
+# Stock LK2 skips app_load_connsys() when b_mode == RECOVERY_BOOT (2)
+# (opd2501_lk_b.img, app/mt_boot/io_task.c, 0xfc54..0xfc64), leaving
+# consys/wifi emi-addr=0, no WFDMA memory-region, no CONN_RO preload and no
+# hardware EMI MPU setup, so wlan_drv_gen4m_6878.ko mtk_axi_probe fails with
+# -ENODEV (-19). The WLAN page therefore offers a restart through a normal
+# boot, whose LK2 runs app_load_connsys(), and the init_boot handoff takes a
+# one-time flag in misc and unpacks this recovery over that boot.
+[wlan]
+modules = ["rfkill", "wlan_drv_gen4m_6878"]
+mounts = ["nvdata", "nvcfg"]
+helpers = [{ program = "/vendor/bin/conninfra_loader", skip_if_prop = "vendor.connsys.driver.ready=yes" }]
+post_helper_modules = ["bluetooth", "bt_drv_6878"]
+writes = [
+    { path = "/dev/wmtWifi", value = "WR-BUF:NVRAM", file = "/mnt/vendor/nvdata/APCFG/APRDEB/WIFI", file_align = 256 },
+    { path = "/dev/wmtWifi", value = "1" },
+]
+ready_dt_node = "/proc/device-tree/wifi@18400000"
+ready_dt_emi = "/proc/device-tree/consys@18000000"
+handoff_reboot = true
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# Vendor and ColorOS diagnostic/crash log folders inside /data.
+[wipe]
+logs = [
+    "/data/vendor/aee_exp",
+    "/data/vendor/connsyslog",
+    "/data/vendor/log",
+    "/data/vendor/tombstones",
+    "/data/oplus/log",
+    "/data/persist_log",
+]

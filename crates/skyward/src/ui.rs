@@ -15,6 +15,7 @@ use crate::systems;
 use crate::updates;
 use crate::wipe::{self, Eraser, Step};
 use crate::wlan;
+use crate::wireless;
 use anyhow::{anyhow, ensure, Context, Result};
 use skyward_block::fsck::Fixed;
 use skyward_block::{fstab, mount, probe};
@@ -89,20 +90,36 @@ struct Backlight {
     level: u32,
 }
 
+/// Locate the sysfs directory controlling panel backlight (`max_brightness` /
+/// `brightness`), checking `/sys/class/backlight` first and falling back to
+/// MediaTek-style `/sys/class/leds/lcd-backlight` (or any `*backlight*` LED).
+fn backlight_dir() -> Result<PathBuf> {
+    let list = |root: &str| -> Result<Vec<PathBuf>> {
+        match fs::read_dir(root) {
+            Ok(rd) => {
+                let mut dirs: Vec<PathBuf> = rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>()?;
+                dirs.sort();
+                Ok(dirs)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("read {root}")),
+        }
+    };
+    let backlight = list("/sys/class/backlight")?;
+    if let Some(dir) = backlight.iter().find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight")).or(backlight.first()) {
+        return Ok(dir.clone());
+    }
+    let leds = list("/sys/class/leds")?;
+    leds.iter()
+        .find(|d| d.file_name().is_some_and(|n| n == "lcd-backlight"))
+        .or_else(|| leds.iter().find(|d| d.file_name().is_some_and(|n| n.to_string_lossy().contains("backlight"))))
+        .cloned()
+        .ok_or_else(|| anyhow!("no backlight device"))
+}
+
 impl Backlight {
     fn open() -> Result<Self> {
-        let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
-            .context("read /sys/class/backlight")?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
-        dirs.sort();
-        // Qualcomm panels expose panel0-backlight; take it when present.
-        let dir = dirs
-            .iter()
-            .find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight"))
-            .or(dirs.first())
-            .ok_or_else(|| anyhow!("no backlight device"))?
-            .clone();
+        let dir = backlight_dir()?;
         let read = |name: &str| -> Result<u32> {
             fs::read_to_string(dir.join(name))
                 .with_context(|| format!("read {}/{name}", dir.display()))?
@@ -149,7 +166,13 @@ const NORMAL_MAX: [(&str, &str); 3] = [
 /// display driver booted with gives that maximum in the device tree.
 fn normal_max(max: u32) -> Result<u32> {
     let param = "/sys/module/msm_drm/parameters/dsi_display0";
-    let boot = fs::read_to_string(param).with_context(|| format!("read {param}"))?;
+    let boot = match fs::read_to_string(param) {
+        Ok(boot) => boot,
+        // Non-Qualcomm displays (such as MediaTek) expose their normal
+        // maximum directly in sysfs `max_brightness`.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(max),
+        Err(e) => return Err(e).with_context(|| format!("read {param}")),
+    };
     // The panel's node, then its configuration after a colon, as in
     // "qcom,mdss_dsi_m1_42_02_0a_dsc_cmd:"; the driver takes no name
     // without the colon either.
@@ -1252,7 +1275,7 @@ impl<'a> Pages<'a> {
             surface.settle()?;
         }
         eprintln!("display {}", surface.describe());
-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
+        let inputs = Inputs::open(w, h, cfg.touch.writes.clone(), cfg.touch.rotation)?;
         let started = Instant::now();
         let control = Control::open()?;
         let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
@@ -1535,14 +1558,22 @@ impl<'a> Pages<'a> {
         }
         // The WLAN starts off. Without the bundle of the vendor interface's
         // libraries the supplicant does not start, and the WLAN page says why.
+        // A bootloader that skipped the wireless chip's memory setup leaves
+        // the driver unable to start; the page then offers the restart that
+        // has the bootloader set it up before coming back here.
         if let Some(w) = &cfg.wlan {
-            self.app.state.wlan = Some(Wlan::default());
-            let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
-            let libraries = secure::libraries().unwrap_or_else(|e| {
-                let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
-                None
-            });
-            self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            if !wireless::hardware_ready(w) && w.handoff_reboot {
+                self.app.state.wlan_handoff = true;
+                skyward_sys::kmsg("the bootloader left the WLAN unset up; the pages offer a restart through a normal boot")?;
+            } else {
+                self.app.state.wlan = Some(Wlan::default());
+                let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+                let libraries = secure::libraries().unwrap_or_else(|e| {
+                    let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
+                    None
+                });
+                self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            }
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
@@ -2598,6 +2629,25 @@ impl Pages<'_> {
                 let slot = self.info.slot.context("only an A/B phone merges an update")?;
                 skyward_sys::kmsg("merging the update, as the update page asked")?;
                 self.merger = Some(merge::Merger::start(slot, true)?);
+            }
+            // The flag goes in first, then the bootloader message is cleared
+            // so the next start is a normal one. Either failing takes the
+            // flag back out, so a start the user did not ask for cannot find
+            // it; the page says why.
+            Effect::RebootForWlan => {
+                let misc = bcb::misc();
+                let asked = (|| -> Result<()> {
+                    skyward_sys::handoff::write(&misc).context("write the one-time WLAN flag to misc")?;
+                    bcb::clear(&misc).context("clear the bootloader message in misc")?;
+                    skyward_sys::kmsg("restarting through a normal boot to set the WLAN up")?;
+                    power(Target::System)
+                })();
+                if let Err(e) = asked {
+                    let _ = skyward_sys::handoff::clear(&misc);
+                    let why = format!("{e:#}");
+                    let _ = skyward_sys::kmsg(&format!("the WLAN restart was not asked for: {why}"));
+                    self.app.report(&why, now);
+                }
             }
             Effect::Wlan(on) => wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off }),
             Effect::ScanWlan => {

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,28 +14,39 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
         "vendor_boot" => "/lib/modules",
         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
         "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+        "system_dlkm" => {
+            let flat = Path::new("/system_dlkm/flatten/lib/modules");
+            if flat.is_dir() {
+                "/system_dlkm/flatten/lib/modules"
+            } else {
+                "/system_dlkm/lib/modules"
+            }
+        }
         _ => bail!("unknown module source {source:?}"),
     }))
 }
 
 /// Load `names` (module names without `.ko`) with their dependencies. Each
-/// comes from the first of `dirs` that holds it, and its dependencies from
-/// that directory's modules.dep; a module the kernel already has counts as
-/// loaded. Returns the files loaded, dependencies first.
+/// comes from the first of `dirs` that holds it, and its dependencies are
+/// looked for in every one of `dirs`, since a phone keeps its modules in
+/// several places: a module in vendor_dlkm may depend on one in system_dlkm.
+/// A module the kernel already has counts as loaded. Returns the files
+/// loaded, dependencies first.
 pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
+    let mut graph = ModuleGraph { base: PathBuf::new(), deps: BTreeMap::new() };
+    for dir in dirs {
+        if dir.join("modules.dep").is_file() {
+            for (module, deps) in parse_dep(dir)?.deps {
+                graph.deps.entry(module).or_insert(deps);
+            }
+        }
+    }
     let mut loaded = Vec::new();
     for name in names {
         let file = format!("{name}.ko");
-        let dir = dirs
-            .iter()
-            .find(|d| d.join(&file).is_file())
-            .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
-        let graph = parse_dep(dir)?;
-        for m in graph.load_order(std::slice::from_ref(&file)) {
-            let path = graph
-                .resolve_path(&m)
-                .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
+        ensure!(resolve(dirs, &file).is_some(), "{file} is in none of {dirs:?}");
+        for module in graph.load_order(std::slice::from_ref(&file)) {
+            let path = resolve(dirs, &module).ok_or_else(|| anyhow!("{module} is listed in modules.dep but missing"))?;
             insmod(&path, "")?;
             loaded.push(path);
         }
@@ -43,7 +54,16 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
     Ok(loaded)
 }
 
-/// A `modules.dep` graph: each module file mapped to the module files it
+/// The file `name` in the first of `dirs` that holds it, directly or in a
+/// folder below.
+fn resolve(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        let direct = dir.join(name);
+        if direct.is_file() { Some(direct) } else { find_file(dir, name) }
+    })
+}
+
+/// A `modules.dep` graph:/// A `modules.dep` graph: each module file mapped to the module files it
 /// depends on. Keys and values are reduced to bare file names so the graph is
 /// independent of where the modules were sourced from (GKI devices keep them
 /// in several places: vendor_boot ramdisk, vendor_dlkm, vendor).
@@ -176,6 +196,20 @@ mod tests {
         let g = ModuleGraph { base: PathBuf::new(), deps };
         let order = g.load_order(&["a.ko".to_string()]);
         assert_eq!(order, vec!["c.ko", "b.ko", "a.ko"]);
+    }
+
+    #[test]
+    fn a_dependency_is_found_in_another_module_folder() {
+        let vendor = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        fs::write(vendor.path().join("wlan.ko"), b"wlan").unwrap();
+        fs::write(vendor.path().join("modules.dep"), "/lib/modules/wlan.ko: /lib/modules/rfkill.ko\n").unwrap();
+        fs::write(system.path().join("rfkill.ko"), b"rfkill").unwrap();
+        fs::write(system.path().join("modules.dep"), "/lib/modules/rfkill.ko:\n").unwrap();
+        let dirs = vec![vendor.path().to_path_buf(), system.path().to_path_buf()];
+        assert_eq!(resolve(&dirs, "rfkill.ko"), Some(system.path().join("rfkill.ko")));
+        assert_eq!(resolve(&dirs, "wlan.ko"), Some(vendor.path().join("wlan.ko")));
+        assert_eq!(resolve(&dirs, "absent.ko"), None);
     }
 
     #[test]

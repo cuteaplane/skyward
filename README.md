@@ -216,6 +216,21 @@ is built as a static program:
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
 
+On a phone whose bootloader skips the wireless chip's setup when it starts the
+recovery, the recovery offers a restart through a normal boot instead. The
+init_boot image's first program is then a static handoff that takes a one-time
+flag from misc, unpacks the slot's recovery ramdisk over its root, and otherwise
+becomes the image's original first program, kept as `init.next`. Build it and
+put it in front of a stock init_boot image:
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-handoff-init --target-dir target/handoff-init
+target/release/skyward-pack init-boot \
+  --stock stock/init_boot.img \
+  --handoff target/handoff-init/aarch64-linux-android/release/handoff-init \
+  --out target/init_boot-handoff.img
+```
+
 The packer takes the stock recovery partition out of the build's full update
 package on Xiaomi's server, reading only the part of the package the partition is
 in, and checks its SHA-256 against the device file:

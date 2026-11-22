@@ -158,6 +158,9 @@ pub struct State {
     /// The WLAN, as the runtime last told it; none on a phone whose WLAN the
     /// recovery does not bring up.
     pub wlan: Option<Wlan>,
+    /// The bootloader left the wireless chip unset up this start, and a
+    /// restart through a normal boot is offered to set it up.
+    pub wlan_handoff: bool,
     /// The network the password page is for, and what is typed there.
     pub joining: Option<Network>,
     /// The network the details page is of, as it was found.
@@ -254,6 +257,7 @@ impl Default for State {
             part_work: None,
             update: Standing::None,
             wlan: None,
+            wlan_handoff: false,
             joining: None,
             details: None,
             adding: None,
@@ -344,7 +348,7 @@ impl State {
     /// phone also keeps its recovery in a partition of each slot.
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
-            Screen::Wlan => self.wlan.is_some(),
+            Screen::Wlan => self.wlan.is_some() || self.wlan_handoff,
             Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
             Screen::Systems => self.dual_boot,
             _ => true,

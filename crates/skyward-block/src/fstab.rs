@@ -51,18 +51,39 @@ pub fn entries(text: &str) -> Vec<Entry> {
     out
 }
 
+/// Candidate fstab groups in priority order: vendor/odm for the running
+/// hardware, then first-stage ramdisk for the running hardware, then Qualcomm's
+/// default locations. The first group that yields any entries wins.
+fn table_groups(hardware: Option<&str>) -> Vec<Vec<PathBuf>> {
+    let mut groups = Vec::new();
+    if let Some(hw) = hardware.filter(|h| !h.is_empty()) {
+        groups.push(vec![PathBuf::from(format!("/vendor/etc/fstab.{hw}")), PathBuf::from(format!("/odm/etc/fstab.{hw}"))]);
+        groups.push(vec![PathBuf::from(format!("/first_stage_ramdisk/fstab.{hw}"))]);
+    }
+    if hardware != Some("qcom") {
+        groups.push(FILES.iter().map(PathBuf::from).collect());
+    }
+    groups
+}
+
 /// Every entry of the phone's own table, read from wherever the table is.
 fn table() -> Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    for file in FILES {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {file}")),
-        };
-        out.extend(entries(&text));
+    let hardware = crate::boot_param("androidboot.hardware").ok().flatten();
+    for group in table_groups(hardware.as_deref()) {
+        let mut out = Vec::new();
+        for file in &group {
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+            };
+            out.extend(entries(&text));
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    Ok(Vec::new())
 }
 
 /// What the phone's own table says about `mount_point`.
@@ -165,5 +186,40 @@ mod tests {
     fn comments_and_short_lines_are_passed_over() {
         assert!(entries("# nothing\n\n/dev/x /y f2fs rw\n").is_empty());
         assert_eq!(entries(TABLE).len(), 3);
+    }
+
+    #[test]
+    fn table_groups_follow_hardware_with_qcom_fallback() {
+        assert_eq!(
+            table_groups(Some("mt8775")),
+            vec![
+                vec![PathBuf::from("/vendor/etc/fstab.mt8775"), PathBuf::from("/odm/etc/fstab.mt8775")],
+                vec![PathBuf::from("/first_stage_ramdisk/fstab.mt8775")],
+                vec![PathBuf::from("/vendor/etc/fstab.qcom"), PathBuf::from("/odm/etc/fstab.qcom")],
+            ]
+        );
+        assert_eq!(
+            table_groups(Some("qcom")),
+            vec![
+                vec![PathBuf::from("/vendor/etc/fstab.qcom"), PathBuf::from("/odm/etc/fstab.qcom")],
+                vec![PathBuf::from("/first_stage_ramdisk/fstab.qcom")],
+            ]
+        );
+        assert_eq!(
+            table_groups(None),
+            vec![vec![PathBuf::from("/vendor/etc/fstab.qcom"), PathBuf::from("/odm/etc/fstab.qcom")]]
+        );
+    }
+
+    #[test]
+    fn parses_mediatek_data_and_persist_entries() {
+        let mtk = "\
+/dev/block/by-name/userdata /data f2fs noatime,nosuid,nodev,discard,inlinecrypt wait,check,quota,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption,fsverity\n\
+/dev/block/by-name/persist /mnt/vendor/persist ext4 noatime,nosuid,nodev wait,check\n";
+        let parsed = entries(mtk);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].extra("metadata_encryption"), None);
+        assert_eq!(parsed[0].extra("keydirectory"), Some("/metadata/vold/metadata_encryption"));
+        assert!(names(&parsed[1], "persist"));
     }
 }

@@ -2439,6 +2439,7 @@ dependencies = [
  "cpio",
  "libc",
  "lz4_flex 0.14.0",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -2473,6 +2474,18 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "libc",
+]
+
+[[package]]
+name = "skyward-handoff-init"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "skyward-block",
+ "skyward-bootimg",
+ "skyward-modules",
+ "skyward-sys",
 ]
 
 [[package]]
@@ -2635,6 +2648,7 @@ dependencies = [
  "anyhow",
  "libc",
  "skyward-block",
+ "tempfile",
 ]
 
 [[package]]

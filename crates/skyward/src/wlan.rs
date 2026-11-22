@@ -13,6 +13,7 @@ use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
 use std::fs;
+use std::io::Write as _;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -41,6 +42,9 @@ const WIFI: u32 = 1010;
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a sysfs/dev node written during driver bring-up may take to appear.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -298,7 +302,7 @@ impl Station {
     }
 
     fn start(&self) -> Result<Running> {
-        bring_up(&self.cfg, &self.modules)?;
+        bring_up(&self.cfg, &self.modules, self.libraries.as_deref())?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -620,19 +624,75 @@ impl Station {
     }
 }
 
+/// Library search path combining configured system/vendor dirs with the VNDK bundle.
+fn ld_library_path(cfg: &Config, libraries: Option<&Path>) -> String {
+    let mut path: Vec<String> = cfg.libraries.clone();
+    if let Some(dir) = libraries {
+        path.push(dir.to_string_lossy().into_owned());
+    }
+    path.join(":")
+}
+
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
+fn bring_up(cfg: &Config, modules: &[PathBuf], libraries: Option<&Path>) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     if !net.exists() {
+        for name in &cfg.mounts {
+            match skyward_block::fstab::mount(name) {
+                Ok(at) => skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?,
+                Err(e) => skyward_sys::kmsg(&format!("{name} was not mounted for the WLAN: {e:#}"))?,
+            }
+        }
         for file in &cfg.firmware {
             place(file)?;
         }
         for path in skyward_modules::load(modules, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
+        let lib_path = ld_library_path(cfg, libraries);
+        for helper in &cfg.helpers {
+            if let Some(skip) = &helper.skip_if_prop {
+                let (name, value) = skip.split_once('=').expect("the configuration checked skip_if_prop");
+                if skyward_sys::prop(name).as_deref() == Some(value) {
+                    skyward_sys::kmsg(&format!("skipped {}: {name} is {value}", helper.program))?;
+                    continue;
+                }
+            }
+            let output = Process::new(&helper.program)
+                .env("LD_LIBRARY_PATH", &lib_path)
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| format!("start {}", helper.program))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!("{} exited with {}: {}", helper.program, output.status, stderr.trim());
+            }
+            skyward_sys::kmsg(&format!("ran {}", helper.program))?;
+        }
+        if !cfg.post_helper_modules.is_empty() {
+            for path in skyward_modules::load(modules, &cfg.post_helper_modules)? {
+                skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+            }
+        }
         for w in &cfg.writes {
-            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            let path = Path::new(&w.path);
+            let until = Instant::now() + WRITE_WAIT;
+            while !path.exists() {
+                ensure!(Instant::now() < until, "{} did not appear in {} seconds", w.path, WRITE_WAIT.as_secs());
+                thread::sleep(Duration::from_millis(100));
+            }
+            let desc = match &w.file {
+                Some(file) => format!("write {} + {file} to {}", w.value, w.path),
+                None => format!("write {} to {}", w.value, w.path),
+            };
+            let payload = write_payload(w).with_context(|| desc.clone())?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(&payload))
+                .context(desc)?;
         }
         let until = Instant::now() + INTERFACE_WAIT;
         while !net.exists() {
@@ -679,14 +739,10 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if socket.exists() {
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
-    let mut path: Vec<String> = cfg.libraries.clone();
-    if let Some(dir) = libraries {
-        path.push(dir.to_string_lossy().into_owned());
-    }
     let mut child = Process::new(&cfg.supplicant)
         .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
-        .env("LD_LIBRARY_PATH", path.join(":"))
+        .env("LD_LIBRARY_PATH", ld_library_path(cfg, libraries))
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -722,3 +778,64 @@ fn end(child: &mut Child, control: Option<&Control>) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Builds the byte payload for a configured `write`, optionally appending
+/// bytes from `w.file` truncated down to a multiple of `w.file_align`.
+fn write_payload(w: &skyward_config::Write) -> Result<Vec<u8>> {
+    let mut buf = w.value.as_bytes().to_vec();
+    if let Some(file) = &w.file {
+        let mut data = fs::read(file).with_context(|| format!("read {file}"))?;
+        if let Some(align) = w.file_align {
+            ensure!(align > 0, "file_align must be positive");
+            let trimmed = data.len() - (data.len() % align);
+            ensure!(trimmed > 0, "{file} is shorter than {align} bytes");
+            data.truncate(trimmed);
+        }
+        buf.extend_from_slice(&data);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_payload_handles_plain_and_aligned_file_values() {
+        let plain = skyward_config::Write {
+            path: "/dev/wmtWifi".into(),
+            value: "1".into(),
+            file: None,
+            file_align: None,
+        };
+        assert_eq!(write_payload(&plain).unwrap(), b"1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let nvram = dir.path().join("WIFI");
+        let mut raw: Vec<u8> = (0..6146).map(|i| (i % 251) as u8).collect();
+        fs::write(&nvram, &raw).unwrap();
+
+        let nvram_write = skyward_config::Write {
+            path: "/dev/wmtWifi".into(),
+            value: "WR-BUF:NVRAM".into(),
+            file: Some(nvram.to_string_lossy().into_owned()),
+            file_align: Some(256),
+        };
+        let payload = write_payload(&nvram_write).unwrap();
+        assert_eq!(payload.len(), 12 + 6144);
+        assert_eq!(&payload[..12], b"WR-BUF:NVRAM");
+        raw.truncate(6144);
+        assert_eq!(&payload[12..], &raw[..]);
+
+        let short = dir.path().join("SHORT");
+        fs::write(&short, [0u8; 100]).unwrap();
+        let short_write = skyward_config::Write {
+            path: "/dev/wmtWifi".into(),
+            value: "WR-BUF:NVRAM".into(),
+            file: Some(short.to_string_lossy().into_owned()),
+            file_align: Some(256),
+        };
+        assert!(write_payload(&short_write).is_err());
+    }
+}
+

@@ -69,6 +69,11 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         }
         if program.anew {
             end_left(&s)?;
+        } else if running(&s.path).is_none()
+            && (s.ready_service.as_deref().is_some_and(registered) || s.ready_hardware_service.as_deref().is_some_and(registered_hardware))
+        {
+            skyward_sys::kmsg(&format!("{} is left alone; its service is already registered", s.path))?;
+            continue;
         }
         // A property the program an earlier run of the recovery service
         // started has set says nothing of the one started now, which the

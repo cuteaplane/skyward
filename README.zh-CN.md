@@ -162,6 +162,16 @@ cargo build --release -p skyward-pack
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
 
+如果手机的引导程序在启动恢复模式时跳过了无线芯片的初始化，恢复模式会提供一次通过正常开机流程的重启：init_boot 镜像的第一个程序换成一个静态的交接程序，它从 misc 取走一次性标记，把当前槽位 vendor_boot 中的恢复 ramdisk 解包到根目录；没有标记时则交回镜像原来的第一个程序（保存为 `init.next`）。构建它并放到原厂 init_boot 镜像前面：
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-handoff-init --target-dir target/handoff-init
+target/release/skyward-pack init-boot \
+  --stock stock/init_boot.img \
+  --handoff target/handoff-init/aarch64-linux-android/release/handoff-init \
+  --out target/init_boot-handoff.img
+```
+
 打包工具从小米服务器上这个版本的完整更新包中取出原厂 recovery 分区，只读取这个分区所在的部分，并且按照设备配置文件核对 SHA-256：
 
 ```sh

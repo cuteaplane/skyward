@@ -57,7 +57,7 @@ impl App {
             return;
         }
         self.state.wlan = Some(w);
-        if matches!(self.screen(), Screen::Home | Screen::Wlan | Screen::WlanNetwork | Screen::Update | Screen::SkywardUpdate) {
+        if self.split_active() || matches!(self.screen(), Screen::Home | Screen::Wlan | Screen::WlanNetwork | Screen::Update | Screen::SkywardUpdate) {
             self.refresh();
         }
         // The status bar shows the network joined over every page.
@@ -142,6 +142,22 @@ mod tests {
         assert_eq!(app.screen(), Screen::Wlan);
         assert_eq!(tap(&mut app, &f, &i, Action::Toggle(Switch::Wlan)), vec![Effect::Wlan(false)]);
         assert_eq!(app.state.wlan, Some(Wlan::default()));
+    }
+
+    #[test]
+    fn a_wlan_the_bootloader_left_unset_up_offers_a_restart() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Open(Screen::Wlan)));
+        app.state.wlan_handoff = true;
+        app.refresh();
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Open(Screen::Wlan)), "the WLAN entry shows");
+        tap(&mut app, &f, &i, Action::Open(Screen::Wlan));
+        assert_eq!(app.screen(), Screen::Wlan);
+        let frame = app.frame(&f, &i);
+        assert!(frame.hits.iter().all(|h| h.action != Action::Toggle(Switch::Wlan)), "a switch that cannot work is not offered");
+        assert!(frame.hits.iter().any(|h| h.action == Action::RebootForWlan));
+        assert_eq!(tap(&mut app, &f, &i, Action::RebootForWlan), vec![Effect::RebootForWlan]);
     }
 
     #[test]

@@ -105,7 +105,7 @@ mod sys {
     use anyhow::{bail, ensure, Context, Result};
     use skyward_block::area::HEADER;
     use skyward_block::{dm, BY_NAME};
-    use skyward_bootimg::{BootImage, Ramdisk};
+    use skyward_bootimg::{BootImage, Ramdisk, VendorBootImage};
     use skyward_sys::bcb::{self, Bcb};
     use skyward_systems::boot::{Start, INIT, START};
     use std::convert::Infallible;
@@ -274,9 +274,9 @@ mod sys {
     /// them, leaving out those `skip` names. Where one does not load, the
     /// rest still do, and the error names those not loaded.
     fn modules(skip: &[String]) -> Result<()> {
-        let cmdline = fs::read_to_string("/proc/cmdline").context("read /proc/cmdline")?;
-        let bootconfig = match fs::read_to_string("/proc/bootconfig") {
-            Ok(text) => text,
+        let cmdline = String::from_utf8_lossy(&fs::read("/proc/cmdline").context("read /proc/cmdline")?).into_owned();
+        let bootconfig = match fs::read("/proc/bootconfig") {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).context("read /proc/bootconfig"),
         };
@@ -319,11 +319,33 @@ mod sys {
         }
     }
 
-    /// The node of the partition `name` among the links [`BY_NAME`] holds,
-    /// where the code shared with the recovery looks for it; returns its
-    /// (major, minor).
-    fn by_name(name: &str) -> Result<(u32, u32)> {
-        partition(name, &format!("{BY_NAME}/{name}"), PARTITION_TIMEOUT)
+    /// Wait up to `within` for the first available partition matching `names`
+    /// (in priority order across each directory scan), make its node under
+    /// [`BY_NAME`], and return the matched partition name.
+    fn by_name_any(names: &[&str], within: Duration) -> Result<String> {
+        let start = Instant::now();
+        loop {
+            let mut found = Vec::new();
+            for entry in fs::read_dir("/sys/class/block").context("read /sys/class/block")? {
+                let path = entry?.path().join("uevent");
+                let (_, partname, dev) = uevent(&fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)?;
+                if let Some(partname) = partname
+                    && names.iter().any(|&n| n == partname)
+                {
+                    found.push((partname, dev));
+                }
+            }
+            for &name in names {
+                if let Some((_, dev)) = found.iter().find(|(n, _)| n == name) {
+                    node(&format!("{BY_NAME}/{name}"), libc::S_IFBLK, 0o600, *dev)?;
+                    return Ok(name.to_string());
+                }
+            }
+            if start.elapsed() > within {
+                bail!("no partition {} showed within {within:?}", names.join(" or "));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Lay the root `start` names out as a device, once its area is found
@@ -450,11 +472,22 @@ mod sys {
     /// when the bootloader starts the recovery, and its own first program
     /// started, once what the start set up is taken down.
     fn recovery() -> Result<Infallible> {
-        let name = format!("recovery{}", skyward_block::slot_suffix()?.unwrap_or_default());
-        by_name(&name)?;
+        let suffix = skyward_block::slot_suffix()?.unwrap_or_default();
+        let rec = format!("recovery{suffix}");
+        let vendor_boot = format!("vendor_boot{suffix}");
+        let name = by_name_any(&[&rec, &vendor_boot], PARTITION_TIMEOUT)?;
         let at = format!("{BY_NAME}/{name}");
-        let image = BootImage::parse(&fs::read(&at).with_context(|| format!("read {at}"))?).with_context(|| format!("read the image in {at}"))?;
-        let ramdisk = Ramdisk::decode(&image.ramdisk).with_context(|| format!("read the ramdisk in {at}"))?;
+        let raw = fs::read(&at).with_context(|| format!("read {at}"))?;
+        let compressed = if VendorBootImage::is_vendor_boot(&raw) {
+            VendorBootImage::parse(&raw)
+                .with_context(|| format!("read the image in {at}"))?
+                .recovery_ramdisk()
+                .with_context(|| format!("read the recovery ramdisk in {at}"))?
+                .to_vec()
+        } else {
+            BootImage::parse(&raw).with_context(|| format!("read the image in {at}"))?.ramdisk
+        };
+        let ramdisk = Ramdisk::decode(&compressed).with_context(|| format!("read the ramdisk in {at}"))?;
         take_down()?;
         ramdisk.unpack(Path::new("/")).with_context(|| format!("unpack the ramdisk in {at}"))?;
         log(&format!("the ramdisk in {at} is unpacked, and its first program takes over"));

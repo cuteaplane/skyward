@@ -26,9 +26,16 @@ pub struct Encryption {
 }
 
 impl Encryption {
-    /// Read what an entry of the phone's own table says.
+    /// Read what an entry of the phone's own table says. When `metadata_encryption`
+    /// is omitted alongside `keydirectory`, AOSP vold defaults to standard
+    /// AES-256-XTS (`aes-xts-plain64`) with unwrapped keys.
     pub fn of(entry: &Entry) -> Result<Encryption> {
-        let said = entry.extra("metadata_encryption").context("the phone says its data partition is not encrypted whole")?;
+        let Some(said) = entry.extra("metadata_encryption") else {
+            if entry.extra("keydirectory").is_some() {
+                return Ok(Encryption { cipher: "aes-xts-plain64".to_string(), wrapped: false });
+            }
+            anyhow::bail!("the phone says its data partition is not encrypted whole");
+        };
         let (name, rest) = said.split_once(':').unwrap_or((said, ""));
         let cipher = CIPHERS
             .iter()
@@ -76,6 +83,12 @@ mod tests {
         assert_eq!(Encryption::of(&e).unwrap(), Encryption { cipher: "aes-xts-plain64".into(), wrapped: true });
         let plain = entry("metadata_encryption=adiantum");
         assert_eq!(Encryption::of(&plain).unwrap(), Encryption { cipher: "xchacha12,aes-adiantum-plain64".into(), wrapped: false });
+    }
+
+    #[test]
+    fn keydirectory_without_metadata_encryption_defaults_to_plain_aes_xts() {
+        let e = entry("wait,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption");
+        assert_eq!(Encryption::of(&e).unwrap(), Encryption { cipher: "aes-xts-plain64".into(), wrapped: false });
     }
 
     #[test]

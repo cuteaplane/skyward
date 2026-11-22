@@ -11,7 +11,14 @@ use std::convert::Infallible;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+pub use crate::{BAD_TYPE, DriverError};
+
+/// Whether the process has already detected the running servicemanager's
+/// libbinder header mark (`RECO` vs `SYST`).
+static HEADER_DETECTED: AtomicBool = AtomicBool::new(false);
 
 /// The driver every program on the phone reaches its neighbours through.
 const DEVICE: &str = "/dev/binder";
@@ -120,7 +127,15 @@ impl Binder {
         if map == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("map the driver's replies");
         }
-        Ok(Binder { file, map, served })
+        let binder = Binder { file, map, served };
+        if node == Path::new(DEVICE)
+            && !HEADER_DETECTED.load(Ordering::Acquire)
+            && let Some(mark) = crate::service::probe_header(&binder)
+        {
+            crate::parcel::set_header(mark);
+            HEADER_DETECTED.store(true, Ordering::Release);
+        }
+        Ok(binder)
     }
 
     /// The service directory, which every program reaches at handle 0. The
@@ -284,7 +299,7 @@ impl Binder {
                     if td.flags & TF_STATUS_CODE != 0 {
                         let code = unsafe { std::ptr::read_unaligned(td.buffer as *const i32) };
                         self.free(td.buffer)?;
-                        bail!("the call failed in the driver with error {code}");
+                        return Err(DriverError(code).into());
                     }
                     let data = unsafe { std::slice::from_raw_parts(td.buffer as *const u8, td.data_size as usize) };
                     return Ok(Some(Reply { binder: self, buffer: td.buffer, data }));

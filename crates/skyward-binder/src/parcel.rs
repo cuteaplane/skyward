@@ -1,9 +1,25 @@
 use anyhow::{bail, Context, Result};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The mark libbinder writes into every call header. Both ends have to agree
 /// on it: it tells apart the copies of libbinder a phone carries, and the one
-/// the recovery's own programs are built from is the recovery copy.
-const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+/// the recovery's own programs are built from is the recovery copy (`RECO`),
+/// while some OEM recoveries overwrite `/system/lib64/libbinder.so` with the
+/// system build (`SYST`).
+pub const RECOVERY_HEADER: i32 = i32::from_be_bytes(*b"RECO");
+pub const SYSTEM_HEADER: i32 = i32::from_be_bytes(*b"SYST");
+
+static HEADER: AtomicI32 = AtomicI32::new(RECOVERY_HEADER);
+
+/// Return the libbinder call header mark currently used by [`Parcel::call`].
+pub fn header() -> i32 {
+    HEADER.load(Ordering::Relaxed)
+}
+
+/// Set the libbinder call header mark used by [`Parcel::call`].
+pub fn set_header(mark: i32) {
+    HEADER.store(mark, Ordering::Relaxed);
+}
 
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.
@@ -70,13 +86,18 @@ impl Payload for Parcel {
 }
 
 impl Parcel {
-    /// A call to `interface`, opened with the header libbinder reads before
-    /// it looks at anything the method itself takes.
+    /// A call to `interface`, opened with the configured libbinder header mark.
     pub fn call(interface: &str) -> Parcel {
+        Parcel::call_with_header(interface, header())
+    }
+
+    /// A call to `interface`, opened with an explicit libbinder header `mark`
+    /// before anything the method itself takes.
+    pub fn call_with_header(interface: &str, mark: i32) -> Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        p.i32(mark);
         p.string(interface);
         p
     }
@@ -305,9 +326,13 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static HEADER_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_call_opens_with_the_header_and_the_interface_name() {
+        let _guard = HEADER_LOCK.lock().unwrap();
         let p = Parcel::call("a.b.IC");
         let mut r = Reader::new(p.bytes());
         assert_eq!(r.i32().unwrap(), i32::MIN, "strict mode gathers");
@@ -315,6 +340,27 @@ mod tests {
         assert_eq!(r.i32().unwrap(), 0x5245_434f, "the recovery's mark, RECO");
         assert_eq!(r.string().unwrap(), "a.b.IC");
         assert_eq!(r.here(), p.bytes().len(), "the header is all of it");
+    }
+
+    #[test]
+    fn a_call_header_can_use_system_mark_and_update_atomically() {
+        let _guard = HEADER_LOCK.lock().unwrap();
+        let p = Parcel::call_with_header("a.b.IC", SYSTEM_HEADER);
+        let mut r = Reader::new(p.bytes());
+        assert_eq!(r.i32().unwrap(), i32::MIN);
+        assert_eq!(r.i32().unwrap(), -1);
+        assert_eq!(r.i32().unwrap(), 0x5359_5354, "the system's mark, SYST");
+        assert_eq!(r.string().unwrap(), "a.b.IC");
+
+        let prev = header();
+        set_header(SYSTEM_HEADER);
+        assert_eq!(header(), SYSTEM_HEADER);
+        let p2 = Parcel::call("a.b.ID");
+        let mut r2 = Reader::new(p2.bytes());
+        r2.i32().unwrap();
+        r2.i32().unwrap();
+        assert_eq!(r2.i32().unwrap(), SYSTEM_HEADER);
+        set_header(prev);
     }
 
     #[test]

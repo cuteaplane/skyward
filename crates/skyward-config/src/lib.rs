@@ -106,6 +106,20 @@ pub struct Stock {
 pub struct Wlan {
     /// The driver's kernel modules; what they depend on loads first.
     pub modules: Vec<String>,
+    /// Partitions mounted best-effort before the driver starts, such as the
+    /// NVRAM data and configuration MediaTek's WLAN stack reads. A mount
+    /// that fails is logged and the WLAN still tries to come up.
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    /// Oneshot helper programs run after loading modules and before `writes`
+    /// (for example MediaTek `/vendor/bin/conninfra_loader` to initialize CONNSYS).
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
+    /// Kernel modules loaded after `helpers` finish and before `writes`
+    /// (e.g. MediaTek `bt_drv_6878` after `conninfra_loader` initializes
+    /// `conninfra_core`, so both BT and WIFI register pre-cal callbacks).
+    #[serde(default)]
+    pub post_helper_modules: Vec<String>,
     /// What is written once they are in, each value to its file, such as
     /// what tells a platform driver it may start the chip.
     #[serde(default)]
@@ -129,13 +143,52 @@ pub struct Wlan {
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
+    /// Where the bootloader leaves the memory it gave the wireless chip, on
+    /// phones whose bootloader skips that setup when it starts the
+    /// recovery: the node whose `memory-region` it sets.
+    #[serde(default)]
+    pub ready_dt_node: Option<String>,
+    /// The node whose `emi-addr` the bootloader sets once it has set the
+    /// chip up. Where it is not named, `ready_dt_node`'s own `emi-addr` is
+    /// read; OPD2501's `wifi@18400000` keeps a zero `emi-addr` even on a
+    /// normal boot, while `consys@18000000` gets the nonzero one.
+    #[serde(default)]
+    pub ready_dt_emi: Option<String>,
+    /// Whether a WLAN the bootloader left unset up is offered by restarting
+    /// through a normal boot, with a one-time flag in misc that the
+    /// init_boot handoff takes.
+    #[serde(default)]
+    pub handoff_reboot: bool,
+}
+
+/// A helper program run as the WLAN comes up, and when it can be left out.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Helper {
+    /// The program's path.
+    pub program: String,
+    /// A property that, when it holds `name=value`, says the helper has
+    /// already done its work: running it again would repeat it. On
+    /// MediaTek, `vendor.connsys.driver.ready=yes` keeps a second
+    /// `conninfra_loader` from crashing inside its own varargs.
+    #[serde(default)]
+    pub skip_if_prop: Option<String>,
 }
 
 /// A value written to a file, such as a switch in sysfs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Write {
     pub path: String,
+    #[serde(default)]
     pub value: String,
+    /// Optional file whose contents are appended after `value` in a single
+    /// write(2) call (e.g. MediaTek `WR-BUF:NVRAM` + NVRAM blob).
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Optional byte alignment to truncate trailing checksum bytes from
+    /// `file` down to a multiple of this size (e.g. `256` strips the 2-byte
+    /// checksum off a 6146-byte MediaTek WIFI NVRAM file to 6144 bytes).
+    #[serde(default)]
+    pub file_align: Option<usize>,
 }
 
 /// The partition holding the firmware images of a phone's processors and
@@ -312,6 +365,10 @@ impl Default for Modules {
 /// something before a recovery can read touches from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Touch {
+    /// Clockwise rotation in degrees (0, 90, 180, or 270) applied to raw touch
+    /// coordinates to match the native DRM display orientation.
+    #[serde(default)]
+    pub rotation: u16,
     /// What is written once the touchscreen's input device has appeared,
     /// each value to its file: the driver makes that device as the last
     /// step of starting the controller.
@@ -566,6 +623,14 @@ impl DeviceConfig {
                 ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
             }
         }
+        ensure!(
+            matches!(cfg.touch.rotation, 0 | 90 | 180 | 270),
+            "[touch] rotation: {} is not one of 0, 90, 180, 270",
+            cfg.touch.rotation
+        );
+        for w in &cfg.touch.writes {
+            check_write("touch", w)?;
+        }
         if let Some(stock) = &cfg.stock {
             let name = stock.package.rsplit('/').next().unwrap_or_default();
             ensure!(
@@ -582,6 +647,28 @@ impl DeviceConfig {
         }
         if let Some(wlan) = &cfg.wlan {
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
+            for name in &wlan.mounts {
+                ensure!(!name.is_empty() && !name.contains('/'), "[wlan] mounts: {name} is not a partition's name");
+            }
+            for helper in &wlan.helpers {
+                ensure!(helper.program.starts_with('/'), "[wlan] helpers: {} is not an absolute path", helper.program);
+                if let Some(prop) = &helper.skip_if_prop {
+                    let (name, value) = prop.split_once('=').with_context(|| format!("[wlan] helpers: {prop} is not name=value"))?;
+                    ensure!(
+                        !name.is_empty() && !value.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')),
+                        "[wlan] helpers: {prop} is not a property set to a value"
+                    );
+                }
+            }
+            for (field, node) in [("ready_dt_node", &wlan.ready_dt_node), ("ready_dt_emi", &wlan.ready_dt_emi)] {
+                if let Some(node) = node {
+                    ensure!(Path::new(node).is_absolute() && !node.contains(".."), "[wlan] {field}: {node} is not an absolute path");
+                }
+            }
+            for w in &wlan.writes {
+                check_write("wlan", w)?;
+            }
+            ensure!(!wlan.handoff_reboot || wlan.ready_dt_node.is_some(), "[wlan] handoff_reboot needs ready_dt_node to tell when the WLAN is not ready");
             for file in &wlan.firmware {
                 let name = Path::new(&file.name);
                 let plain = name.components().all(|c| matches!(c, std::path::Component::Normal(_)));
@@ -602,6 +689,18 @@ impl DeviceConfig {
         }
         Ok(cfg)
     }
+}
+
+/// Validates a configured sysfs/dev node write entry.
+fn check_write(section: &str, w: &Write) -> Result<()> {
+    ensure!(!w.value.is_empty() || w.file.is_some(), "[{section}] writes: {} has neither value nor file", w.path);
+    if let Some(file) = &w.file {
+        ensure!(Path::new(file).is_absolute() && !file.contains(".."), "[{section}] writes: {file} is not an absolute path");
+    }
+    if let Some(align) = w.file_align {
+        ensure!(align > 0 && w.file.is_some(), "[{section}] writes: file_align needs a positive size and a file");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -696,7 +795,7 @@ mod tests {
         assert_eq!(cfg.modules.load, ["synaptics_tcm2"]);
         assert_eq!(
             cfg.touch.writes,
-            [Write { path: "/sys/class/touch/touch_dev/enable_touch_raw".into(), value: "0".into() }],
+            [Write { path: "/sys/class/touch/touch_dev/enable_touch_raw".into(), value: "0".into(), file: None, file_align: None }],
             "its controller reports positions itself"
         );
         assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into() }));
@@ -892,7 +991,7 @@ mod tests {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
         let wlan = cfg.wlan.expect("the 13 Ultra's WLAN is described");
         assert_eq!(wlan.modules, ["qca_cld3_kiwi_v2"]);
-        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into() }]);
+        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into(), file: None, file_align: None }]);
         assert_eq!(wlan.firmware[0].partition, None);
         assert_eq!(wlan.firmware[1].partition.as_deref(), Some("persist"));
         assert_eq!(wlan.firmware[1].path, "kiwi_v2/wlan_mac.bin");
@@ -908,7 +1007,7 @@ mod tests {
         assert!(cfg.modules.sources.iter().any(|s| s == "system_dlkm"), "the kernel's own modules are a source");
         let wlan = cfg.wlan.expect("the 17 Ultra's WLAN is described");
         assert_eq!(wlan.modules, ["rfkill", "qca_cld3_peach_v2"]);
-        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into() }]);
+        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into(), file: None, file_align: None }]);
         assert!(wlan.firmware.is_empty(), "the vendor's own links reach its settings and persist's MAC address");
         assert_eq!(wlan.libraries, ["/system/lib64", "/vendor/lib64"], "the recovery's own libraries come first");
         assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204", "as the stock system asks it");
@@ -947,5 +1046,58 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn opd2501_parses_cleanly() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/opd2501.toml")).unwrap();
+        assert_eq!(cfg.device.codename, "opd2501");
+        assert_eq!(cfg.device.brand, "OPPO");
+        assert_eq!(cfg.device.model, "OPPO Pad Air 5");
+        assert!(cfg.device.ab);
+        assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density, cfg.display.corner_radius), (1980, 2800, 360, 65));
+        assert_eq!(cfg.touch.rotation, 270);
+        assert_eq!(cfg.partitions.mounted, ["persist"]);
+        assert!(cfg.modules.load.is_empty());
+        let wlan = cfg.wlan.expect("the Pad Air 5's WLAN is described");
+        assert_eq!(wlan.mounts, ["nvdata", "nvcfg"]);
+        assert_eq!(wlan.helpers.len(), 1);
+        assert_eq!(wlan.helpers[0].skip_if_prop.as_deref(), Some("vendor.connsys.driver.ready=yes"));
+        assert_eq!(wlan.post_helper_modules, ["bluetooth", "bt_drv_6878"]);
+        assert_eq!(
+            wlan.writes,
+            [
+                Write {
+                    path: "/dev/wmtWifi".into(),
+                    value: "WR-BUF:NVRAM".into(),
+                    file: Some("/mnt/vendor/nvdata/APCFG/APRDEB/WIFI".into()),
+                    file_align: Some(256),
+                },
+                Write { path: "/dev/wmtWifi".into(), value: "1".into(), file: None, file_align: None },
+            ]
+        );
+        assert_eq!(wlan.ready_dt_node.as_deref(), Some("/proc/device-tree/wifi@18400000"));
+        assert_eq!(wlan.ready_dt_emi.as_deref(), Some("/proc/device-tree/consys@18000000"));
+        assert!(wlan.handoff_reboot);
+    }
+
+    #[test]
+    fn write_entries_validate_file_and_alignment() {
+        let base = "[device]\ncodename = \"x\"\n[wlan]\nmodules = []\ninterface = \"wlan0\"\nsupplicant = \"/s\"\nservice = \"a/b\"\nprobe = \"http://p/\"\n";
+        let with_wlan = |writes: &str| DeviceConfig::parse(&format!("{base}writes = [{writes}]\n"));
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", value = \"WR-BUF:NVRAM\", file = \"/mnt/vendor/nvdata/WIFI\", file_align = 256 }").is_ok());
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", file = \"/mnt/vendor/nvdata/WIFI\" }").is_ok());
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", value = \"\" }").is_err(), "neither value nor file");
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", value = \"1\", file = \"relative/path\" }").is_err(), "relative file");
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", value = \"1\", file = \"/a/../b\" }").is_err(), "traversal in file");
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", value = \"1\", file_align = 256 }").is_err(), "file_align without file");
+        assert!(with_wlan("{ path = \"/dev/wmtWifi\", file = \"/a/b\", file_align = 0 }").is_err(), "zero file_align");
+        assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n[touch]\nwrites = [{ path = \"/dev/t\", value = \"\" }]\n").is_err());
+    }
+
+    #[test]
+    fn invalid_touch_rotation_is_refused() {
+        let bad = "[device]\ncodename = \"x\"\n[touch]\nrotation = 45\n";
+        assert!(DeviceConfig::parse(bad).is_err());
     }
 }
