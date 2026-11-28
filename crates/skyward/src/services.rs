@@ -1,19 +1,22 @@
 use anyhow::{bail, ensure, Context, Result};
-use procfs::process::{FDTarget, MMapPath, Process};
+use procfs::process::{all_processes, FDTarget, MMapPath};
+use procfs::{ProcError, ProcResult};
 use skyward_config::Service;
 use skyward_programs::script::{Socket, SocketKind};
 use skyward_programs::secure::Started;
 use skyward_sys::ueventd;
 use skyward_vab::Mounted;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,30 @@ const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// How long a program gets to become what it says it will be.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_POLL: Duration = Duration::from_millis(100);
+
+/// How long a supervised program gets to exit cleanly on SIGTERM before
+/// SIGKILL is sent.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+static SUPERVISED: OnceLock<Mutex<Vec<Supervised>>> = OnceLock::new();
+static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+
+struct Supervised {
+    path: String,
+    group: u64,
+    stop: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+}
+
+fn supervised() -> &'static Mutex<Vec<Supervised>> {
+    SUPERVISED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Allocate a fresh dependency group id for [`start_in_group`].
+pub fn new_group() -> u64 {
+    NEXT_GROUP.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Where the kernel says the highest capability it knows.
 const CAP_LAST_CAP: &str = "/proc/sys/kernel/cap_last_cap";
@@ -58,6 +85,13 @@ const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// `libraries` is a directory of shared libraries every one of them may
 /// need, searched after whatever it names itself.
 pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
+    start_in_group(new_group(), programs, libraries)
+}
+
+/// Start `programs` as [`start`] does, tagging every supervised program
+/// with `group` so [`stop_holding`] stops dependents later in the same
+/// group before their dependency.
+pub fn start_in_group(group: u64, programs: &[Started], libraries: Option<&Path>) -> Result<()> {
     let known = accounts();
     for program in programs {
         let (s, who, given) = readied(program, libraries, &known)?;
@@ -85,7 +119,16 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
         }
         let waiting = s.clone();
         let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
-        thread::Builder::new().name(name).spawn(move || supervise(&s, &who, &given)).context("start a supervising thread")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let pid = Arc::new(AtomicU32::new(0));
+        supervised()
+            .lock()
+            .expect("the supervised program list is not poisoned")
+            .push(Supervised { path: s.path.clone(), group, stop: stop.clone(), pid: pid.clone() });
+        thread::Builder::new()
+            .name(name)
+            .spawn(move || supervise(&s, &who, &given, stop, pid))
+            .context("start a supervising thread")?;
         ready(&waiting)?;
     }
     Ok(())
@@ -359,33 +402,53 @@ fn ready(s: &Service) -> Result<()> {
     }
 }
 
-fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
-    loop {
+fn supervise(s: &Service, who: &Credentials, given: &Given, stop: Arc<AtomicBool>, current_pid: Arc<AtomicU32>) {
+    while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let ended = match running(&s.path) {
-            Some(pid) => wait_for(pid).map(|()| format!("pid {pid}, left by an earlier recovery service, exited")),
-            None => run(s, who, given),
+            Some(pid) => {
+                current_pid.store(pid, Ordering::Release);
+                if stop.load(Ordering::Acquire) {
+                    current_pid.store(0, Ordering::Release);
+                    break;
+                }
+                let waited = wait_for(pid).map(|()| format!("pid {pid}, left by an earlier recovery service, exited"));
+                current_pid.store(0, Ordering::Release);
+                waited
+            }
+            None => run(s, who, given, &stop, &current_pid),
         };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let line = match ended {
             Ok(how) => format!("{}: {how}", s.path),
             Err(e) => format!("{}: {e:#}", s.path),
         };
         let _ = skyward_sys::kmsg(&line);
-        if started.elapsed() < RESTART_DELAY {
-            thread::sleep(RESTART_DELAY);
+        let deadline = started + RESTART_DELAY;
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            thread::sleep(STOP_POLL);
         }
     }
 }
 
 /// Start the program and wait for it to end.
-fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
+fn run(s: &Service, who: &Credentials, given: &Given, stop: &AtomicBool, current_pid: &AtomicU32) -> Result<String> {
     let handed = given.make()?;
     let mut child = command(s, who, given, &handed).spawn().with_context(|| format!("start {}", s.path))?;
+    let pid = child.id();
+    current_pid.store(pid, Ordering::Release);
     // The program has its sockets now, and as init does, the recovery
     // keeps none of them open itself.
     drop(handed);
-    let status = child.wait().context("wait for it")?;
-    Ok(format!("pid {} ended: {status}", child.id()))
+    if stop.load(Ordering::Acquire) {
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    let status = child.wait().context("wait for it");
+    current_pid.store(0, Ordering::Release);
+    let status = status?;
+    Ok(format!("pid {pid} ended: {status}"))
 }
 
 /// The program as it is started: with what it is given, from the top of the
@@ -431,41 +494,229 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
     cmd
 }
 
-/// Lock in memory every file the running programs have mapped or open on
-/// the `mounted` partitions, so they keep working once those partitions
-/// are written over, and give the mount points the files are on. The
-/// locked mappings stay for the rest of the recovery's life.
-pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
-    let mut files = BTreeSet::new();
-    // A program run once has ended, and one between restarts has nothing in
-    // memory to keep either.
-    for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
-        let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
-        for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
-            if let MMapPath::Path(p) = map.pathname {
-                files.insert(p);
+/// Stop every supervised service holding the block filesystem `device`
+/// (and any dependents later in the same dependency group, in reverse
+/// startup order) so the filesystem can unmount cleanly.
+pub fn stop_holding(device: (u32, u32)) -> Result<usize> {
+    let holders = skyward_block::mount::holding(device)?;
+    if holders.is_empty() {
+        return Ok(0);
+    }
+    let holder_pids: HashSet<u32> = holders.iter().filter_map(|(pid, _)| u32::try_from(*pid).ok()).collect();
+    let mut holder_exes = HashSet::new();
+    for pid in &holder_pids {
+        match fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) => {
+                holder_exes.insert(exe);
             }
-        }
-        for fd in process.fd().with_context(|| format!("read the files {} has open", s.path))? {
-            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {} has open", s.path))?.target {
-                files.insert(p);
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read /proc/{pid}/exe")),
         }
     }
-    let mut busy: Vec<PathBuf> = Vec::new();
-    for file in files {
-        let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else { continue };
-        if !fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.is_file() {
+
+    let selected: Vec<(String, Arc<AtomicU32>)> = {
+        let list = supervised().lock().expect("the supervised program list is not poisoned");
+        let mut stopped_groups = HashSet::new();
+        let mut picked = Vec::new();
+        for entry in list.iter() {
+            if entry.stop.load(Ordering::Acquire) {
+                continue;
+            }
+            let pid = entry.pid.load(Ordering::Acquire);
+            let matches = stopped_groups.contains(&entry.group)
+                || (pid != 0 && holder_pids.contains(&pid))
+                || holder_exes.contains(Path::new(&entry.path));
+            if matches {
+                stopped_groups.insert(entry.group);
+                entry.stop.store(true, Ordering::Release);
+                picked.push((entry.path.clone(), entry.pid.clone()));
+            }
+        }
+        picked.reverse();
+        picked
+    };
+
+    let mut stopped = 0;
+    for (path, pid_arc) in selected {
+        let Some(pid) = (match pid_arc.load(Ordering::Acquire) {
+            0 => running(&path),
+            p => Some(p),
+        }) else {
             continue;
+        };
+        if kill_signal(pid, libc::SIGTERM).with_context(|| format!("send SIGTERM to {path} (pid {pid})"))? {
+            if !wait_for_timeout(pid, STOP_TIMEOUT)?
+                && kill_signal(pid, libc::SIGKILL).with_context(|| format!("send SIGKILL to {path} (pid {pid})"))?
+            {
+                wait_for(pid)?;
+            }
+            let _ = skyward_sys::kmsg(&format!("{path}: stopped (pid {pid})"));
+            stopped += 1;
+        }
+    }
+    Ok(stopped)
+}
+
+fn kill_signal(pid: u32, sig: libc::c_int) -> io::Result<bool> {
+    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(e)
+}
+
+/// Lock in memory every file that running processes have mapped or open on
+/// the `mounted` partitions (or on loop devices backed by them), detach any
+/// loop devices backed by `mounted`, and return the slot mount points still
+/// kept busy so they can be detached rather than synchronously unmounted.
+pub fn pin(mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
+    let mut slot_devs = HashMap::new();
+    for m in mounted {
+        slot_devs.insert(skyward_block::devnum(&m.device)?, m.mount_point.clone());
+    }
+    if slot_devs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut loop_to_slot: HashMap<(u32, u32), PathBuf> = HashMap::new();
+    let mut slot_loops: Vec<(skyward_block::loopdev::Attached, PathBuf)> = Vec::new();
+    for l in skyward_block::loopdev::attached()? {
+        if let Some(slot_point) = loop_slot(&l.backing_file, &slot_devs, mounted) {
+            loop_to_slot.insert(l.dev, slot_point.clone());
+            slot_loops.push((l, slot_point));
+        }
+    }
+
+    let mut files_to_lock = BTreeSet::new();
+    let mut busy_slots = BTreeSet::new();
+    let mut busy_loops = HashSet::new();
+    let self_pid = std::process::id();
+
+    for p in all_processes().context("list the processes")? {
+        let Some(p) = present(p)? else { continue };
+        if p.pid() as u32 == self_pid {
+            continue;
+        }
+        // Kernel threads have no executable and hold no files.
+        if present(p.exe())?.is_none() {
+            continue;
+        }
+        let proc_dir = Path::new("/proc").join(p.pid().to_string());
+        if let Some(maps) = present(p.maps())? {
+            for map in maps {
+                let MMapPath::Path(path) = map.pathname else { continue };
+                let dev = (map.dev.0 as u32, map.dev.1 as u32);
+                if mark_dev(dev, &slot_devs, &loop_to_slot, &mut busy_slots, &mut busy_loops) {
+                    files_to_lock.insert(path);
+                }
+            }
+        }
+        if let Some(fds) = present(p.fd())? {
+            for fd in fds {
+                let Some(fd) = present(fd)? else { continue };
+                let fd_path = proc_dir.join("fd").join(fd.fd.to_string());
+                let meta = match fs::metadata(&fd_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).with_context(|| format!("stat {}", fd_path.display())),
+                };
+                if mark_dev(devnum_of(&meta), &slot_devs, &loop_to_slot, &mut busy_slots, &mut busy_loops)
+                    && meta.is_file()
+                    && let FDTarget::Path(path) = fd.target
+                {
+                    files_to_lock.insert(path);
+                }
+            }
+        }
+        for dir in ["cwd", "root"] {
+            let dir_path = proc_dir.join(dir);
+            let meta = match fs::metadata(&dir_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("stat {}", dir_path.display())),
+            };
+            mark_dev(devnum_of(&meta), &slot_devs, &loop_to_slot, &mut busy_slots, &mut busy_loops);
+        }
+    }
+
+    for file in files_to_lock {
+        match fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", file.display())),
         }
         lock(&file)?;
         let _ = skyward_sys::kmsg(&format!("kept {} in memory", file.display()));
-        if !busy.contains(&m.mount_point) {
-            busy.push(m.mount_point.clone());
+    }
+
+    for (l, slot_point) in slot_loops {
+        let mut loop_busy = busy_loops.contains(&l.dev);
+        for point in skyward_block::mount::points_of(l.dev)?.into_iter().rev() {
+            if loop_busy {
+                skyward_block::mount::umount_detach(&point)?;
+            } else if skyward_block::mount::umount(&point).is_err() {
+                skyward_block::mount::umount_detach(&point)?;
+                loop_busy = true;
+            }
+        }
+        skyward_block::loopdev::detach(&l.device)?;
+        if loop_busy {
+            busy_slots.insert(slot_point);
         }
     }
-    Ok(busy)
+
+    Ok(busy_slots.into_iter().collect())
+}
+
+fn present<T>(read: ProcResult<T>) -> Result<Option<T>> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(ProcError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn devnum_of(meta: &fs::Metadata) -> (u32, u32) {
+    let dev = meta.dev() as libc::dev_t;
+    (libc::major(dev) as u32, libc::minor(dev) as u32)
+}
+
+fn mark_dev(
+    dev: (u32, u32),
+    slot_devs: &HashMap<(u32, u32), PathBuf>,
+    loop_to_slot: &HashMap<(u32, u32), PathBuf>,
+    busy_slots: &mut BTreeSet<PathBuf>,
+    busy_loops: &mut HashSet<(u32, u32)>,
+) -> bool {
+    if let Some(slot_point) = slot_devs.get(&dev) {
+        busy_slots.insert(slot_point.clone());
+        return true;
+    }
+    if loop_to_slot.contains_key(&dev) {
+        busy_loops.insert(dev);
+        return true;
+    }
+    false
+}
+
+fn slot_mount_by_prefix(backing_file: &Path, mounted: &[Mounted]) -> Option<PathBuf> {
+    mounted
+        .iter()
+        .filter(|m| backing_file.starts_with(&m.mount_point))
+        .max_by_key(|m| m.mount_point.as_os_str().len())
+        .map(|m| m.mount_point.clone())
+}
+
+fn loop_slot(backing_file: &Path, slot_devs: &HashMap<(u32, u32), PathBuf>, mounted: &[Mounted]) -> Option<PathBuf> {
+    match fs::metadata(backing_file) {
+        Ok(meta) => slot_devs.get(&devnum_of(&meta)).cloned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => slot_mount_by_prefix(backing_file, mounted),
+        Err(_) => slot_mount_by_prefix(backing_file, mounted),
+    }
 }
 
 /// Map `path` whole and lock the mapping: its pages then stay in memory
@@ -526,20 +777,40 @@ pub fn running(path: &str) -> Option<u32> {
 
 /// Wait for a process that is not our child to exit.
 fn wait_for(pid: u32) -> Result<()> {
+    wait_for_pid(pid, None).map(|_| ())
+}
+
+/// Wait for `pid` to exit up to `timeout`; returns `false` on timeout.
+fn wait_for_timeout(pid: u32, timeout: Duration) -> Result<bool> {
+    wait_for_pid(pid, Some(Instant::now() + timeout))
+}
+
+fn wait_for_pid(pid: u32, deadline: Option<Instant>) -> Result<bool> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     if fd < 0 {
         let e = io::Error::last_os_error();
         // It exited between being found and being opened.
         if e.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(());
+            return Ok(true);
         }
         return Err(e).context("open a pidfd");
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     loop {
-        if unsafe { libc::poll(&mut pfd, 1, -1) } >= 0 {
-            return Ok(());
+        let ms = match deadline {
+            None => -1,
+            Some(until) => until
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(libc::c_int::MAX as u128) as libc::c_int,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        if rc == 0 {
+            return Ok(false);
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {

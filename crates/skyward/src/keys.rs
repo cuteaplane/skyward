@@ -100,9 +100,10 @@ pub fn serves_elements(steps: &[Step]) -> bool {
 /// the weaver that reaches its secure element through it starts. Each
 /// program names every folder its libraries are looked for in.
 pub fn start(steps: &[Step]) -> Result<()> {
+    let group = crate::services::new_group();
     for step in steps {
         match step {
-            Step::Start(program) => crate::services::start(std::slice::from_ref(program.as_ref()), None)?,
+            Step::Start(program) => crate::services::start_in_group(group, std::slice::from_ref(program.as_ref()), None)?,
             Step::ServeElements => {
                 let readers = skyward_omapi::start()?;
                 skyward_sys::kmsg(&format!("{} is served, with a reader for each of {} secure elements: {}", skyward_omapi::SERVICE, readers.len(), readers.join(", ")))?;

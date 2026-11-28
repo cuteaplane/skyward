@@ -503,8 +503,13 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     }
     for item in items.iter().filter(|i| matches!(i.part, Part::Boot | Part::Efs)) {
         let device = target(item, slot);
-        for point in mount::points_of(skyward_block::devnum(&device)?)? {
-            mount::umount(&point).with_context(|| format!("{} is in use at {}", device.display(), point.display()))?;
+        let dev = skyward_block::devnum(&device)?;
+        let points = mount::points_of(dev)?;
+        if !points.is_empty() {
+            crate::services::stop_holding(dev).with_context(|| format!("stop services using {}", device.display()))?;
+            for point in points.into_iter().rev() {
+                mount::umount(&point).with_context(|| format!("{} is in use at {}", device.display(), point.display()))?;
+            }
         }
     }
     if system {
