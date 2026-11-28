@@ -196,7 +196,7 @@ fn long_page(cx: &Ctx) -> Canvas {
 /// How tall a long page whose content ends at `bottom` is: to the bottom
 /// margin after it, and never shorter than one screen.
 fn fitted(t: &Theme, bottom: f32) -> u32 {
-    ((bottom + t.m.pad_bottom).ceil() as u32).max(t.m.h)
+    ((bottom + t.m.bottom_margin).ceil() as u32).max(t.m.h)
 }
 
 /// Trim a long page to its content plus the bottom margin, and never shorter

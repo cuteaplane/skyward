@@ -78,20 +78,21 @@ pub struct Hero {
     pub chevron: Rgba,
 }
 
-pub const TABLET_MIN_W_DP: f32 = 840.0;
-pub const TABLET_MIN_H_DP: f32 = 520.0;
-pub const WIDE_THRESHOLD_DP: f32 = 600.0;
-pub const CONTENT_MAX_W_DP: f32 = 720.0;
-pub const SIDEBAR_W_DP: f32 = 384.0;
+/// Thresholds and caps for wide and landscape tablet layouts, in dp.
+const SPLIT_MIN_W_DP: f32 = 840.0;
+const SPLIT_MIN_H_DP: f32 = 520.0;
+const WIDE_THRESHOLD_DP: f32 = 600.0;
+const CONTENT_MAX_W_DP: f32 = 720.0;
+const SIDEBAR_W_DP: f32 = 384.0;
 
-/// Whether a panel of `w` × `h` pixels at `px_per_dp` uses the landscape tablet
-/// split layout.
-pub fn is_tablet(w: u32, h: u32, px_per_dp: f32) -> bool {
+/// Whether a panel of `w` × `h` pixels at `px_per_dp` uses the landscape split-pane
+/// layout.
+pub fn is_split(w: u32, h: u32, px_per_dp: f32) -> bool {
     let (w_dp, h_dp) = (w as f32 / px_per_dp, h as f32 / px_per_dp);
-    w > h && w_dp >= TABLET_MIN_W_DP && h_dp >= TABLET_MIN_H_DP
+    w > h && w_dp >= SPLIT_MIN_W_DP && h_dp >= SPLIT_MIN_H_DP
 }
 
-/// Pixel width of the left navigation sidebar on a tablet panel `w` wide.
+/// Pixel width of the left navigation sidebar on a split-pane panel `w` wide.
 pub fn sidebar_width(w: u32, px_per_dp: f32) -> u32 {
     ((SIDEBAR_W_DP * px_per_dp).round() as u32).min(((w as f32) * 0.36).round() as u32)
 }
@@ -104,7 +105,7 @@ pub struct Metrics {
     pub h: u32,
     pub px_per_dp: f32,
     pub margin: f32,
-    pub pad_bottom: f32,
+    pub bottom_margin: f32,
     pub card_radius: f32,
     pub card_gap: f32,
     pub section_block: f32,
@@ -208,7 +209,7 @@ fn metrics(w: u32, h: u32, px_per_dp: f32) -> Metrics {
         h,
         px_per_dp,
         margin,
-        pad_bottom: dp(24.0),
+        bottom_margin: dp(24.0),
         card_radius: dp(20.0),
         card_gap: dp(12.0),
         section_block: dp(45.67),
@@ -389,13 +390,18 @@ mod tests {
     #[test]
     fn phone_metrics_stay_unchanged_and_wide_surfaces_center_to_720dp() {
         let phone = Theme::light(1440, 3200, 3.5).m;
-        assert!(!is_tablet(1440, 3200, 3.5));
+        assert!(!is_split(1440, 3200, 3.5));
         assert!((phone.margin - phone.dp(12.0)).abs() < 1e-4);
         assert!((phone.title_x - phone.dp(28.6)).abs() < 1e-4);
-        assert!((phone.pad_bottom - phone.dp(24.0)).abs() < 1e-4);
+        assert!((phone.bottom_margin - phone.dp(24.0)).abs() < 1e-4);
 
-        // OPD2501: 2800x1980 @ 360 dpi (ppd = 2.25) -> 1244.4 x 880 dp
-        assert!(is_tablet(2800, 1980, 2.25));
+        // 11-inch landscape tablet (2800x1980 @ 360 dpi -> 1244.4 x 880 dp)
+        assert!(is_split(2800, 1980, 2.25));
+        assert!(!is_split(1980, 2800, 2.25));
+        assert!(!is_split(2400, 1080, 3.0));
+        assert!(is_split(1680, 1040, 2.0));
+        assert!(!is_split(1678, 1040, 2.0));
+        assert!(!is_split(1680, 1038, 2.0));
         assert_eq!(sidebar_width(2800, 2.25), 864);
         let detail = Theme::light(2800 - 864, 1980, 2.25).m;
         assert!((detail.w as f32 - 2.0 * detail.margin - detail.dp(CONTENT_MAX_W_DP)).abs() < 1.0);

@@ -3,12 +3,6 @@
 
 use super::*;
 
-/// Whether `r` in a split-screen sidebar shows an active press effect.
-fn sidebar_row_wide(t: &Theme, r: Rect) -> bool {
-    let m = &t.m;
-    (r.x - m.margin).abs() < 0.5 && (r.w - (m.w as f32 - m.margin * 2.0)).abs() < 0.5
-}
-
 /// Which sidebar root entry owns `screen`, for highlighting the active item.
 pub(super) fn sidebar_section(screen: Screen, restore_job: bool) -> Option<Screen> {
     match screen {
@@ -38,7 +32,11 @@ pub(super) fn sidebar_section(screen: Screen, restore_job: bool) -> Option<Scree
         | Screen::Filesystem
         | Screen::PartWork
         | Screen::Logs => Some(Screen::Advanced),
-        Screen::Settings | Screen::ScreenOff | Screen::Language | Screen::TimeZone | Screen::SkywardUpdate => Some(Screen::Settings),
+        Screen::Settings
+        | Screen::ScreenOff
+        | Screen::Language
+        | Screen::TimeZone
+        | Screen::SkywardUpdate => Some(Screen::Settings),
         Screen::Reboot => Some(Screen::Reboot),
         Screen::Home | Screen::Search | Screen::Fastboot | Screen::CantStart | Screen::Unhandled => None,
     }
@@ -50,10 +48,12 @@ pub(super) enum SidebarDrag {
     Scroll { last: f32 },
 }
 
-pub(super) struct Tablet {
+pub(super) struct Split {
     pub(super) sidebar_w: u32,
     pub(super) detail_w: u32,
     pub(super) frame: Option<Frame>,
+    pub(super) spots: Option<Vec<Spot>>,
+    pub(super) key_pane: Pane,
     pub(super) canvas: Canvas,
     pub(super) detail_canvas: Canvas,
     pub(super) active: Option<Screen>,
@@ -75,16 +75,20 @@ pub(super) struct Tablet {
     pub(super) tracker: Tracker,
     pub(super) touch_sidebar: bool,
     pub(super) charge_dither: Option<glow::Dither>,
+    pub(super) turn: Option<Turn>,
+    pub(super) behind: Option<Canvas>,
 }
 
-impl Tablet {
-    pub(super) fn new(w: u32, h: u32, px_per_dp: f32) -> Tablet {
+impl Split {
+    pub(super) fn new(w: u32, h: u32, px_per_dp: f32) -> Split {
         let sidebar_w = crate::theme::sidebar_width(w, px_per_dp);
         let detail_w = w - sidebar_w;
-        Tablet {
+        Split {
             sidebar_w,
             detail_w,
             frame: None,
+            spots: None,
+            key_pane: Pane::Sidebar,
             canvas: Canvas::new(sidebar_w, h),
             detail_canvas: Canvas::new(detail_w, h),
             active: Some(Screen::About),
@@ -106,11 +110,68 @@ impl Tablet {
             tracker: Tracker::default(),
             touch_sidebar: false,
             charge_dither: None,
+            turn: None,
+            behind: None,
         }
     }
 
-    fn max_scroll(&self, h: u32) -> f32 {
+    pub(super) fn max_scroll(&self, h: u32) -> f32 {
         (self.height - h as f32).max(0.0)
+    }
+
+    pub(super) fn resting(&self) -> f32 {
+        self.seek.map_or(self.scroll, |(target, _)| target)
+    }
+
+    pub(super) fn seek_to(&mut self, target: f32, now: u64) -> bool {
+        let at = self.scroll;
+        self.fling = None;
+        let next = (target != at).then(|| (target, Spring::new(now, at - target, 0.0, SEEK_PERIOD)));
+        let changed = next.is_some() || self.seek.is_some();
+        self.seek = next;
+        changed
+    }
+
+    pub(super) fn invalidate_frame(&mut self) {
+        self.frame = None;
+        self.spots = None;
+        self.row_art = None;
+    }
+
+    pub(super) fn stop_motion(&mut self) {
+        self.drag = SidebarDrag::Idle;
+        self.touch_sidebar = false;
+        self.fling = None;
+        self.bounce = None;
+        self.seek = None;
+        self.pull = 0.0;
+        self.row_press = None;
+        self.row_art = None;
+        self.turn = None;
+        self.behind = None;
+    }
+
+    pub(super) fn compose_split(&mut self, out: &mut Canvas, detail: &Canvas, corners: f32, now: u64) {
+        if let Some(turn) = self.turn.as_mut() {
+            let spring = *turn.spring.get_or_insert_with(|| Spring::new(now, -1000.0, 0.0, BACK_PERIOD));
+            let (x, done) = spring.at(now);
+            if !done {
+                let (w, h) = (out.w, out.h);
+                let mut behind = self.behind.take().filter(|c| c.w == w && c.h == h).unwrap_or_else(|| Canvas::new(w, h));
+                behind.blit_at(&self.canvas, 0, 0);
+                behind.blit_at(detail, self.sidebar_w, 0);
+                let along = 1.0 + x / 1000.0;
+                let wf = w as f32;
+                let (at, shift, dim) = ((along * wf).round() as i32, (BEHIND_SHIFT * wf * (1.0 - along)).round() as i32, BEHIND_DIM * (1.0 - along));
+                out.slide(&turn.left, &behind, at, shift, dim, corners);
+                self.behind = Some(behind);
+                return;
+            }
+            self.turn = None;
+            self.behind = None;
+        }
+        out.blit_at(&self.canvas, 0, 0);
+        out.blit_at(detail, self.sidebar_w, 0);
     }
 
     fn clamp_scroll(&mut self, h: u32) {
@@ -118,56 +179,26 @@ impl Tablet {
     }
 
     fn overscroll(&self, h: u32, now: u64) -> f32 {
-        if self.pull != 0.0 {
-            motion::rubber(self.pull, h as f32)
-        } else {
-            self.bounce.map_or(0.0, |b| b.at(now).0)
-        }
+        scroll::overscroll(self.pull, self.bounce, h, now)
     }
 
     fn in_motion(&self, now: u64) -> bool {
-        self.fling.is_some_and(|fl| !fl.at(now).1)
-            || self.bounce.is_some_and(|b| !b.at(now).1)
-            || self.seek.is_some_and(|(_, s)| !s.at(now).1)
+        scroll::in_motion(self.fling, self.bounce, self.seek, now)
     }
 
     fn catch(&mut self, h: u32, now: u64) -> bool {
-        let glide = self.fling.take().is_some_and(|fl| !fl.at(now).1);
-        let seeking = self.seek.take().is_some_and(|(_, s)| !s.at(now).1);
-        let spring = self.bounce.take().map(|b| b.at(now)).filter(|&(_, done)| !done);
-        if let Some((offset, _)) = spring {
-            self.pull = motion::unrubber(offset, h as f32);
-        }
-        glide || seeking || spring.is_some()
+        scroll::catch(&mut self.pull, &mut self.bounce, &mut self.fling, &mut self.seek, h, now)
     }
 
     fn drag_by(&mut self, h: u32, d: f32) -> bool {
-        let mut d = d;
-        if self.pull != 0.0 {
-            let pull = self.pull + d;
-            if pull * self.pull > 0.0 {
-                self.pull = pull;
-                return true;
-            }
-            self.pull = 0.0;
-            d = pull;
-        }
         let max = self.max_scroll(h);
-        let next = self.scroll + d;
-        self.scroll = next.clamp(0.0, max);
-        self.pull = next - self.scroll;
+        scroll::drag_by(&mut self.scroll, &mut self.pull, max, d);
         true
     }
 
     fn settle_fold(&mut self, h: u32, now: u64) -> bool {
-        let Some(fr) = self.frame.as_ref() else { return false };
-        let at = self.scroll;
-        let rest = fr.settle(at).min(self.max_scroll(h));
-        if rest != at {
-            self.seek = Some((rest, Spring::new(now, at - rest, 0.0, FOLD_PERIOD)));
-            return true;
-        }
-        false
+        let max = self.max_scroll(h);
+        scroll::settle_fold(self.frame.as_ref(), self.scroll, max, &mut self.seek, now)
     }
 
     fn pressing(&self) -> Option<Action> {
@@ -178,21 +209,11 @@ impl Tablet {
     }
 
     fn let_row_go(&mut self, now: u64) -> bool {
-        let Some(p) = self.row_press else { return false };
-        if now < p.rise {
-            self.row_press = None;
-            self.row_art = None;
-        } else if p.fall.is_none() {
-            self.row_press = Some(RowPress { fall: Some(now), ..p });
-        }
-        true
+        scroll::let_row_go(&mut self.row_press, &mut self.row_art, now)
     }
 
     fn bar_wanted(&self, t: &Theme) -> Option<(bool, bool)> {
-        let fr = self.frame.as_ref()?;
-        let scroll = self.scroll;
-        let under = (fr.content_top - widgets::bar_bottom(t) - t.m.dp(20.0)).max(0.0);
-        Some((fr.header && fr.title_lift(scroll) >= t.m.dp(TITLE_FADE_DP), scroll > under))
+        scroll::bar_wanted(self.frame.as_ref(), self.scroll, t)
     }
 
     fn follow_scroll(&mut self, t: &Theme, now: u64) -> bool {
@@ -208,7 +229,8 @@ impl Tablet {
             || self.seek.is_some()
             || self.title.moving(now)
             || self.bar.moving(now)
-            || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now));
+            || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now))
+            || self.turn.is_some();
         if moving {
             return Some(0);
         }
@@ -219,7 +241,7 @@ impl Tablet {
 impl App {
     /// Theme formatted for the left navigation sidebar width.
     pub(super) fn sidebar_theme(&self) -> Theme {
-        let sw = self.tablet.as_ref().map_or(self.w, |tb| tb.sidebar_w);
+        let sw = self.split.as_ref().map_or(self.w, |sp| sp.sidebar_w);
         if self.state.dark {
             Theme::dark(sw, self.h, self.px_per_dp)
         } else {
@@ -240,71 +262,78 @@ impl App {
     pub(super) fn sidebar_active(&self) -> Option<Screen> {
         let restore = self.state.restore.is_some();
         if let Some((Screen::Search, ..)) = self.stack.get(1) {
-            return tablet::sidebar_section(self.screen(), restore);
+            return split::sidebar_section(self.screen(), restore);
         }
         self.stack
             .get(1)
-            .and_then(|(s, _, _)| tablet::sidebar_section(*s, restore).or(Some(*s)))
+            .and_then(|(s, _, _)| split::sidebar_section(*s, restore).or(Some(*s)))
     }
 
-    /// Compose the left navigation sidebar onto `tb.canvas`.
+    /// Compose the left navigation sidebar onto `sp.canvas`.
     pub(super) fn compose_sidebar(&mut self, f: &Fonts, info: &DeviceInfo, now: u64) {
         let desired_active = self.sidebar_active();
         let t = self.sidebar_theme();
         let m = t.m;
         let dark = self.state.dark;
+        let h = self.h;
+        {
+            let term = self.term.as_ref();
+            let sp = self.split.as_mut().expect("sidebar composed only in split view");
+            if sp.active != desired_active {
+                sp.active = desired_active;
+                sp.invalidate_frame();
+                sp.row_press = None;
+            }
+            if sp.frame.is_none() {
+                let cx = Ctx { t: &t, f, info, state: &self.state, term, band: None };
+                let frame = pages::home_with_active(&cx, desired_active);
+                sp.height = frame.height(&t);
+                sp.frame = Some(frame);
+                sp.clamp_scroll(h);
+                if std::mem::take(&mut sp.snap) {
+                    let (title, bar) = sp.bar_wanted(&t).expect("rendered above");
+                    sp.title.jump(title);
+                    sp.bar.jump(bar);
+                }
+            }
+        }
+        let offset = {
+            let sp = self.split.as_ref().expect("sidebar composed only in split view");
+            (sp.scroll + sp.overscroll(h, now)).round()
+        };
+        let light = self.light_on(Pane::Sidebar, offset);
         let state = &self.state;
         let term = self.term.as_ref();
-        let h = self.h;
-        let tb = self.tablet.as_mut().expect("sidebar composed only in split view");
-        if tb.active != desired_active {
-            tb.active = desired_active;
-            tb.frame = None;
-            tb.row_press = None;
-            tb.row_art = None;
-        }
-        if tb.frame.is_none() {
-            let cx = Ctx { t: &t, f, info, state, term, band: None };
-            let frame = pages::home_with_active(&cx, desired_active);
-            tb.height = frame.height(&t);
-            tb.frame = Some(frame);
-            tb.clamp_scroll(h);
-            if std::mem::take(&mut tb.snap) {
-                let (title, bar) = tb.bar_wanted(&t).expect("rendered above");
-                tb.title.jump(title);
-                tb.bar.jump(bar);
-            }
-        }
-        let scroll = tb.scroll;
-        let offset = (scroll + tb.overscroll(h, now)).round();
-        let title = tb.frame.as_ref().expect("rendered above").title;
+        let sp = self.split.as_mut().expect("sidebar composed only in split view");
+        let scroll = sp.scroll;
+        let title = sp.frame.as_ref().expect("rendered above").title;
         let key = (title, dark);
-        if tb.titles.as_ref().is_none_or(|(k, _, _)| *k != key) {
-            tb.titles = Some((key, Blurs::new(widgets::big_title(&t, f, title)), Blurs::new(widgets::small_title(&t, f, title))));
+        if sp.titles.as_ref().is_none_or(|(k, _, _)| *k != key) {
+            sp.titles = Some((key, Blurs::new(widgets::big_title(&t, f, title)), Blurs::new(widgets::small_title(&t, f, title))));
         }
-        if let Some(fold) = tb.frame.as_ref().and_then(|fr| fr.fold) {
+        if let Some(fold) = sp.frame.as_ref().and_then(|fr| fr.fold) {
             let key = (fold.hint, dark);
-            if tb.search_words.as_ref().is_none_or(|(k, _)| *k != key) {
-                tb.search_words = Some((key, widgets::search_words(&t, f, fold.bar, fold.hint)));
+            if sp.search_words.as_ref().is_none_or(|(k, _)| *k != key) {
+                sp.search_words = Some((key, widgets::search_words(&t, f, fold.bar, fold.hint)));
             }
         }
-        if let (Some(press), None) = (tb.row_press.filter(|p| now >= p.rise), &tb.row_art) {
-            let page = &tb.frame.as_ref().expect("rendered above").canvas;
+        if let (Some(press), None) = (sp.row_press.filter(|p| now >= p.rise), &sp.row_art) {
+            let page = &sp.frame.as_ref().expect("rendered above").canvas;
             let (x, y, rw, rh) = row_part(press.rect, page);
             let pressed = t.pressed();
             let band = Band { rows: (y, y + rh), cols: (x, x + rw) };
             let cx = Ctx { t: &pressed, f, info, state, term, band: Some(band) };
             let down = pages::home_with_active(&cx, desired_active).canvas;
             assert_eq!((down.w, down.h), (page.w, page.h), "a sidebar row held down lays out identically");
-            tb.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
+            sp.row_art = Some((page.crop(x, y, rw, rh), down.crop(x, y, rw, rh)));
         }
 
-        let bar_level = tb.bar.level(now);
-        let title_level = tb.title.level(now);
-        let row_level = tb.row_press.map_or(0.0, |p| p.level(now));
-        let pressing = tb.pressing();
-        let frame = tb.frame.as_ref().expect("rendered above");
-        let out = &mut tb.canvas;
+        let bar_level = sp.bar.level(now);
+        let title_level = sp.title.level(now);
+        let row_level = sp.row_press.map_or(0.0, |p| p.level(now));
+        let pressing = sp.pressing();
+        let frame = sp.frame.as_ref().expect("rendered above");
+        let out = &mut sp.canvas;
         let ch = out.h as f32;
         let first = (-offset).clamp(0.0, ch) as usize;
         let last = (frame.canvas.h as f32 - offset).clamp(first as f32, ch) as usize;
@@ -315,15 +344,15 @@ impl App {
         out.fill_rect(0.0, 0.0, out.w as f32, first as f32, frame.bg);
         out.fill_rect(0.0, last as f32, out.w as f32, ch - last as f32, frame.bg);
 
-        if let (Some(press), Some((was, is))) = (tb.row_press, &tb.row_art) {
+        if let (Some(press), Some((was, is))) = (sp.row_press, &sp.row_art) {
             let (x, y, _, _) = row_part(press.rect, &frame.canvas);
             out.relay(was, is, x as i32, y as i32 - offset as i32, row_level);
         }
         if let Some(fold) = &frame.fold {
-            let (_, words) = tb.search_words.as_ref().expect("made above");
+            let (_, words) = sp.search_words.as_ref().expect("made above");
             fold.draw(out, &t, words, offset);
         }
-        let (_, big, small) = tb.titles.as_mut().expect("made above");
+        let (_, big, small) = sp.titles.as_mut().expect("made above");
         if frame.header {
             let level = (1.0 - frame.title_lift(scroll) / m.dp(TITLE_FADE_DP)).clamp(0.0, 1.0);
             draw_faded(out, big, 0.0, -frame.title_lift(offset), t.pal.text, level, (1.0 - level) * m.dp(TITLE_BLUR_DP));
@@ -334,69 +363,59 @@ impl App {
                 widgets::search_bar_held(out, &t, r);
             }
         }
+        if let Some((Group::Page, r, radius, tint)) = light {
+            out.fill_round_rect(r.x, r.y, r.w, r.h, radius, tint);
+        }
         if bar_level > 0.0 {
             widgets::bar_mask(out, &t, &widgets::BAR_MASK[..], frame.bg, bar_level);
         }
         draw_faded(out, small, 0.0, 0.0, t.pal.text, title_level, (1.0 - title_level) * m.dp(TITLE_BLUR_DP));
     }
 
-    /// Advance animations and physics on the tablet sidebar.
+    /// Advance animations and physics on the split sidebar.
     pub(super) fn tick_sidebar(&mut self, now: u64) {
         let t = self.sidebar_theme();
         let h = self.h;
         let mut dirty = false;
-        let tb = self.tablet.as_mut().expect("sidebar tick only in split view");
-        if let Some(p) = tb.row_press {
+        let sp = self.split.as_mut().expect("sidebar tick only in split view");
+        if let Some(p) = sp.row_press {
             if p.gone(now) {
-                tb.row_press = None;
-                tb.row_art = None;
+                sp.row_press = None;
+                sp.row_art = None;
                 dirty = true;
             } else if p.changing(now) {
                 dirty = true;
             }
         }
-        if let Some(fling) = tb.fling {
-            let (y, done) = fling.at(now);
-            let next = y.clamp(0.0, tb.max_scroll(h));
-            if next != tb.scroll {
-                tb.scroll = next;
-                dirty = true;
-            }
-            if next != y {
-                let speed = fling.velocity(now);
-                let period = if speed.abs() <= t.m.dp(HARD_BOUNCE_DP) { 0.4 } else { 0.55 };
-                tb.bounce = Some(Spring::new(now, 0.0, speed, period));
-                tb.fling = None;
-                dirty = true;
-            } else if done {
-                tb.fling = None;
-                dirty |= tb.settle_fold(h, now);
-            }
-        }
-        if let Some(b) = tb.bounce {
-            dirty = true;
-            if b.at(now).1 {
-                tb.bounce = None;
-            }
-        }
-        if let Some((target, spring)) = tb.seek {
-            let (off, done) = spring.at(now);
-            let at = if done { target } else { (target + off).clamp(0.0, tb.max_scroll(h)) };
-            if tb.scroll != at {
-                tb.scroll = at;
-                dirty = true;
-            }
-            if done {
-                tb.seek = None;
-            }
-        }
-        dirty |= tb.follow_scroll(&t, now);
+        let max = sp.max_scroll(h);
+        dirty |= scroll::tick(
+            &mut sp.scroll,
+            &mut sp.fling,
+            &mut sp.bounce,
+            &mut sp.seek,
+            sp.frame.as_ref(),
+            max,
+            t.m.dp(HARD_BOUNCE_DP),
+            now,
+        );
+        dirty |= sp.follow_scroll(&t, now);
+        dirty |= sp.turn.is_some();
         if dirty {
             self.dirty = true;
         }
     }
 
-    /// Handle touch events inside the tablet navigation sidebar.
+    /// End any active full-screen slide transition into split split view.
+    pub(super) fn end_split_transitions(&mut self) {
+        if let Some(sp) = &mut self.split
+            && sp.turn.take().is_some()
+        {
+            sp.behind = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Handle touch events inside the split navigation sidebar.
     pub(super) fn touch_sidebar(&mut self, ev: Touch, now: u64) -> Vec<Effect> {
         let t = self.sidebar_theme();
         let m = t.m;
@@ -407,95 +426,95 @@ impl App {
         let mut tap_action = None;
         let mut promoted_edge = None;
         {
-            let tb = self.tablet.as_mut().expect("sidebar touch only in split view");
-            let pressing_before = tb.pressing();
-            let scroll = tb.scroll;
+            let sp = self.split.as_mut().expect("sidebar touch only in split view");
+            let pressing_before = sp.pressing();
+            let scroll = sp.scroll;
             match ev {
                 Touch::Down(x, y) => {
-                    tb.tracker.clear();
-                    tb.tracker.add(now, y);
+                    sp.tracker.clear();
+                    sp.tracker.add(now, y);
                     let at_left_edge = can_back && x < edge_w;
-                    if at_left_edge && tb.in_motion(now) {
-                        tb.drag = SidebarDrag::Press { x, y, action: None, edge: true, at: now };
+                    if at_left_edge && sp.in_motion(now) {
+                        sp.drag = SidebarDrag::Press { x, y, action: None, edge: true, at: now };
                         return fx;
                     }
-                    if tb.catch(h, now) {
-                        tb.drag = SidebarDrag::Scroll { last: y };
+                    if sp.catch(h, now) {
+                        sp.drag = SidebarDrag::Scroll { last: y };
                         self.dirty = true;
                         return fx;
                     }
-                    let hit = if tb.bar.on && y < widgets::bar_bottom(&t) {
+                    let hit = if sp.bar.on && y < widgets::bar_bottom(&t) {
                         None
                     } else {
-                        tb.frame
+                        sp.frame
                             .as_ref()
                             .and_then(|fr| fr.hit(x, y + scroll).filter(|hit| fr.shown(hit.rect, scroll).is_some_and(|r| r.contains(x, y))))
                     };
                     let action = hit.map(|h| h.action);
-                    if let Some(hit) = hit.filter(|hit| sidebar_row_wide(&t, hit.rect) && !matches!(hit.action, Action::Open(Screen::Search))) {
-                        tb.row_press = Some(RowPress { rect: hit.rect, rise: now + ROW_PRESS_DELAY_MS, fall: None });
-                        tb.row_art = None;
+                    if let Some(hit) = hit.filter(|hit| row_wide(&t, hit.rect) && !matches!(hit.action, Action::Open(Screen::Search))) {
+                        sp.row_press = Some(RowPress { rect: hit.rect, rise: now + ROW_PRESS_DELAY_MS, fall: None });
+                        sp.row_art = None;
                     }
-                    tb.drag = SidebarDrag::Press { x, y, action, edge: at_left_edge, at: now };
+                    sp.drag = SidebarDrag::Press { x, y, action, edge: at_left_edge, at: now };
                 }
-                Touch::Move(x, y) => match std::mem::replace(&mut tb.drag, SidebarDrag::Idle) {
+                Touch::Move(x, y) => match std::mem::replace(&mut sp.drag, SidebarDrag::Idle) {
                     SidebarDrag::Press { x: x0, y: y0, action, edge, at } => {
-                        tb.tracker.add(now, y);
+                        sp.tracker.add(now, y);
                         let (dx, dy) = (x - x0, y - y0);
                         if edge && dx.abs() > slop && dx.abs() > dy.abs() {
-                            tb.let_row_go(now);
-                            tb.touch_sidebar = false;
+                            sp.let_row_go(now);
+                            sp.touch_sidebar = false;
                             promoted_edge = Some(Drag::Edge { start: x0, from_left: true, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) });
                         } else if dy.abs() > slop {
-                            if !tb.catch(h, now) {
-                                tb.drag_by(h, y0 - y);
+                            if !sp.catch(h, now) {
+                                sp.drag_by(h, y0 - y);
                             }
-                            tb.drag = SidebarDrag::Scroll { last: y };
-                            if tb.let_row_go(now) {
+                            sp.drag = SidebarDrag::Scroll { last: y };
+                            if sp.let_row_go(now) {
                                 self.dirty = true;
                             }
                             self.dirty = true;
                         } else {
-                            tb.drag = SidebarDrag::Press { x: x0, y: y0, action, edge, at };
+                            sp.drag = SidebarDrag::Press { x: x0, y: y0, action, edge, at };
                         }
                     }
                     SidebarDrag::Scroll { last } => {
-                        tb.tracker.add(now, y);
-                        if tb.drag_by(h, last - y) {
+                        sp.tracker.add(now, y);
+                        if sp.drag_by(h, last - y) {
                             self.dirty = true;
                         }
-                        tb.drag = SidebarDrag::Scroll { last: y };
+                        sp.drag = SidebarDrag::Scroll { last: y };
                     }
                     SidebarDrag::Idle => {}
                 },
-                Touch::Up => match std::mem::replace(&mut tb.drag, SidebarDrag::Idle) {
+                Touch::Up => match std::mem::replace(&mut sp.drag, SidebarDrag::Idle) {
                     SidebarDrag::Press { action: Some(a), .. } => {
-                        if let Some(p) = &mut tb.row_press {
+                        if let Some(p) = &mut sp.row_press {
                             p.lift(now);
                             self.dirty = true;
                         }
                         tap_action = Some(a);
                     }
                     SidebarDrag::Press { .. } => {}
-                    SidebarDrag::Scroll { .. } if tb.pull != 0.0 => {
-                        tb.bounce = Some(Spring::new(now, motion::rubber(tb.pull, h as f32), 0.0, 0.4));
-                        tb.pull = 0.0;
+                    SidebarDrag::Scroll { .. } if sp.pull != 0.0 => {
+                        sp.bounce = Some(Spring::new(now, motion::rubber(sp.pull, h as f32), 0.0, 0.4));
+                        sp.pull = 0.0;
                         self.dirty = true;
                     }
                     SidebarDrag::Scroll { .. } => {
-                        let speed = -tb.tracker.velocity(now);
-                        let folding = |s: f32| tb.frame.as_ref().is_some_and(|fr| fr.settle(s) != s);
+                        let speed = -sp.tracker.velocity(now);
+                        let folding = |s: f32| sp.frame.as_ref().is_some_and(|fr| fr.settle(s) != s);
                         let glide = (speed.abs() >= m.dp(MIN_FLING_DP)).then(|| {
                             let speed = speed.clamp(-m.dp(MAX_FLING_DP), m.dp(MAX_FLING_DP));
                             Fling::new(now, scroll, speed, self.px_per_dp * 160.0)
                         });
                         match glide {
                             Some(glide) if !(folding(scroll) && folding(glide.at(u64::MAX).0)) => {
-                                tb.fling = Some(glide);
+                                sp.fling = Some(glide);
                                 self.dirty = true;
                             }
                             _ => {
-                                if tb.settle_fold(h, now) {
+                                if sp.settle_fold(h, now) {
                                     self.dirty = true;
                                 }
                             }
@@ -504,7 +523,7 @@ impl App {
                     SidebarDrag::Idle => {}
                 },
             }
-            if tb.pressing() != pressing_before {
+            if sp.pressing() != pressing_before {
                 self.dirty = true;
             }
         }
@@ -519,9 +538,8 @@ impl App {
         fx
     }
 
-    /// Switch the right detail pane to a category picked in the tablet sidebar.
-    fn open_from_sidebar(&mut self, target: Screen, now: u64) -> Vec<Effect> {
-        let l = self.state.lang;
+    /// Switch the right detail pane to a category picked in the split sidebar.
+    pub(super) fn open_from_sidebar(&mut self, target: Screen, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
         if self.stack.len() == 2 && self.screen() == target {
             if target != Screen::Search {
@@ -529,135 +547,23 @@ impl App {
             }
             return fx;
         }
-        // Check active non-interruptible work anywhere in the current detail branch.
-        for &(s, _, _) in &self.stack[1..] {
-            match s {
-                Screen::Systems if self.state.systems_work.is_some() => {
-                    self.say(l.pick(["正在写入，请等待写入完成", "正在寫入，請等待寫入完成", "Writing. Wait for it to finish"]), now);
-                    return fx;
-                }
-                Screen::Editor if self.state.editor.as_ref().is_some_and(|e| e.changed) => {
-                    if self.unsaved_warned.is_none_or(|at| now >= at + TOAST_MS) {
-                        self.unsaved_warned = Some(now);
-                        self.say(
-                            l.pick([
-                                "修改尚未保存，再次点击将放弃修改",
-                                "修改尚未儲存，再次點選將捨棄修改",
-                                "Changes aren't saved. Tap again to discard them",
-                            ]),
-                            now,
-                        );
-                        return fx;
-                    }
-                }
-                Screen::FileJob if self.state.job.as_ref().is_some_and(|j| j.outcome.is_none()) => {
-                    self.say(l.pick(WAIT_OR_STOP_SWITCH), now);
-                    return fx;
-                }
-                Screen::Relabel if self.state.relabel.as_ref().is_some_and(|j| j.outcome.is_none()) => {
-                    self.say(l.pick(WAIT_OR_STOP_SWITCH), now);
-                    return fx;
-                }
-                Screen::PartWork if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) => {
-                    self.say(l.pick(["请等待完成后再切换", "請等待完成後再切換", "Wait for it to finish before switching"]), now);
-                    return fx;
-                }
-                Screen::SkywardUpdate if self.state.skyward_job.as_ref().is_some_and(|j| j.outcome.is_none()) => {
-                    match self.state.skyward_job.as_ref().and_then(|j| j.stage) {
-                        Some(SkywardStage::Write { .. }) => {
-                            self.say(l.pick(["正在写入，请等待写入完成", "正在寫入，請等待寫入完成", "Writing. Wait for it to finish"]), now);
-                        }
-                        _ => self.say(l.pick(WAIT_OR_STOP_SWITCH), now),
-                    }
-                    return fx;
-                }
-                Screen::BackupJob if self.state.backup_job.as_ref().is_some_and(|j| j.outcome.is_none()) => {
-                    let job = self.state.backup_job.as_ref().expect("checked");
-                    let writing = job.restore && job.at.is_some_and(|a| !a.checking);
-                    let said = if writing {
-                        ["正在恢复，请等待恢复完成", "正在還原，請等待還原完成", "Restoring. Wait for it to finish"]
-                    } else {
-                        WAIT_OR_STOP_SWITCH
-                    };
-                    self.say(l.pick(said), now);
-                    return fx;
-                }
-                Screen::Installing => match self.state.install {
-                    Install::Checking { stage: Some(Stage::Signature { .. }), .. } => {
-                        self.state.install = Install::Ending;
-                        fx.push(Effect::Cancel);
-                    }
-                    Install::Checking { .. } => {
-                        self.say(l.pick(["正在读取文件，请稍后再试", "正在讀取檔案，請稍後再試", "Reading the file. Try again shortly"]), now);
-                        return fx;
-                    }
-                    Install::Updating { .. } | Install::Scripting { .. } | Install::Systeming { .. } => {
-                        self.say(l.pick(["正在安装，请等待安装完成", "正在安裝，請等待安裝完成", "Installing. Wait for it to finish"]), now);
-                        return fx;
-                    }
-                    Install::Flashing { .. } => {
-                        self.say(l.pick(["正在刷入，请等待刷入完成", "正在刷入，請等待刷入完成", "Flashing. Wait for it to finish"]), now);
-                        return fx;
-                    }
-                    Install::Opening => {
-                        self.say(l.pick(DATA_OPENING), now);
-                        return fx;
-                    }
-                    Install::Wiping => {
-                        self.say(l.pick(["正在清除，请等待清除完成", "正在清除，請等待清除完成", "Wiping. Wait for it to finish"]), now);
-                        return fx;
-                    }
-                    Install::Starting
-                    | Install::Locked(_)
-                    | Install::Waiting
-                    | Install::Choosing(_)
-                    | Install::SystemChoosing(_)
-                    | Install::Confirming { .. }
-                    | Install::ConfirmingScript => {
-                        self.state.install = Install::Ending;
-                        fx.push(Effect::Cancel);
-                    }
-                    Install::Finished { .. } | Install::Wiped(_) if self.state.source == Source::Rescue => {
-                        self.state.install = Install::Ending;
-                        fx.push(Effect::Cancel);
-                    }
-                    Install::Finished { .. } | Install::Wiped(_) => self.state.install = Install::Idle,
-                    Install::Idle | Install::Ending => {}
-                },
-                _ => {}
+        let branch: Vec<Screen> = self.stack[1..].iter().rev().map(|&(s, _, _)| s).collect();
+        for s in branch {
+            if !self.try_leave(s, false, now, &mut fx) {
+                return fx;
             }
         }
-        // Clean up transient state of the left-behind detail branch.
-        self.state.mount_failure = None;
-        self.state.next_slot = None;
-        self.state.system_pick = None;
-        self.state.asking_delete = false;
-        self.state.clip = None;
-        self.state.file = None;
-        self.state.editor = None;
-        self.unsaved_warned = None;
-        self.state.clash = None;
-        self.state.joining = None;
-        self.state.details = None;
-        self.state.adding = None;
-        self.state.password.clear();
-        self.state.job = None;
-        self.state.relabel = None;
-        self.state.part_work = None;
-        self.state.fs_action = FsAction::Repair;
-        self.state.restore = None;
-        self.state.backup_job = None;
         self.state.confirm = 0.0;
 
         let prev_root = self.stack[1].0;
         if target == Screen::Search {
-            if let Some(tb) = &mut self.tablet
+            if let Some(sp) = &mut self.split
                 && prev_root != Screen::Search
             {
-                tb.before_search = Some(prev_root);
+                sp.before_search = Some(prev_root);
             }
-        } else if let Some(tb) = &mut self.tablet {
-            tb.before_search = None;
+        } else if let Some(sp) = &mut self.split {
+            sp.before_search = None;
         }
         self.stack = vec![self.stack[0], (target, 0.0, Focus::Unset)];
         self.reset_split_caches();
@@ -667,12 +573,6 @@ impl App {
         fx
     }
 }
-
-const WAIT_OR_STOP_SWITCH: Text = [
-    "请等待完成或停止后再切换",
-    "請等待完成或停止後再切換",
-    "Wait for it to finish, or stop it, before switching",
-];
 
 #[cfg(test)]
 mod tests {
@@ -707,7 +607,7 @@ mod tests {
 
         // Tap Settings row inside the sidebar.
         let hit = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -754,7 +654,7 @@ mod tests {
         app.compose(&mut out, &f, &i, "12:00", 0);
         assert_eq!(app.frame(&f, &i).canvas.w, TW);
 
-        // Skip transitions to tablet split view [Home, About].
+        // Skip transitions to split split view [Home, About].
         let skip = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Skip).unwrap().rect.centre();
         app.touch(Touch::Down(skip.0, skip.1), &f, 100);
         app.touch(Touch::Up, &f, 120);
@@ -780,7 +680,7 @@ mod tests {
         app.compose(&mut out, &f, &i, "12:00", 60);
 
         let reboot = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -804,7 +704,7 @@ mod tests {
         let mut out = Canvas::new(TW, TH);
         app.compose(&mut out, &f, &i, "12:00", 0);
         let wipe = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -822,7 +722,7 @@ mod tests {
         app.compose(&mut out, &f, &i, "12:00", 80);
 
         let search = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -855,7 +755,7 @@ mod tests {
         app.compose(&mut out, &f, &i, "12:00", 0);
 
         let settings = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -899,7 +799,7 @@ mod tests {
         app.compose(&mut out, &f, &i, "12:00", 0);
 
         let settings = app
-            .tablet
+            .split
             .as_ref()
             .unwrap()
             .frame
@@ -971,5 +871,304 @@ mod tests {
         assert!(!matches!(app.drag, Drag::Edge { .. }));
         app.touch(Touch::Up, &f, 16030);
         assert_eq!(app.screen(), Screen::Settings);
+    }
+
+    #[test]
+    fn sidebar_switch_cuts_cleanly() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, TW, TH, TPPD);
+        let mut out = Canvas::new(TW, TH);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+
+        let sw = crate::theme::sidebar_width(TW, TPPD);
+        let settings = app
+            .split
+            .as_ref()
+            .unwrap()
+            .frame
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Open(Screen::Settings))
+            .unwrap()
+            .rect
+            .centre();
+        app.touch(Touch::Down(settings.0, settings.1), &f, 100);
+        app.touch(Touch::Up, &f, 120);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert!(app.turn.is_none());
+        app.compose(&mut out, &f, &i, "12:00", 120);
+        assert!(app.split.as_ref().unwrap().row_press.is_none());
+
+        // Switching to Search and closing it restores Settings cleanly without a page slide.
+        let search = app
+            .split
+            .as_ref()
+            .unwrap()
+            .frame
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Open(Screen::Search))
+            .unwrap()
+            .rect
+            .centre();
+        app.touch(Touch::Down(search.0, search.1), &f, 2100);
+        app.touch(Touch::Up, &f, 2120);
+        assert_eq!(app.screen(), Screen::Search);
+        app.compose(&mut out, &f, &i, "12:00", 4000);
+
+        let close = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::CloseSearch).unwrap().rect.centre();
+        app.touch(Touch::Down(sw as f32 + close.0, close.1), &f, 4100);
+        app.touch(Touch::Up, &f, 4120);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert!(app.turn.is_none());
+        app.compose(&mut out, &f, &i, "12:00", 4120);
+    }
+
+    #[test]
+    fn tablet_volume_and_power_keys_navigate_sidebar_and_enter_detail() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, TW, TH, TPPD);
+        let mut out = Canvas::new(TW, TH);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+        assert!(!app.keys);
+
+        // First volume press lights Search in Sidebar without lighting Detail.
+        press(&mut app, Key::VolumeDown, 100);
+        assert!(app.keys);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Search))));
+        assert!(app.light_on(Pane::Sidebar, 0.0).is_some());
+        assert!(app.light(0.0).is_none(), "detail pane stays unlit while focus is on sidebar");
+        app.compose(&mut out, &f, &i, "12:00", 120);
+
+        // Step down Sidebar to its last item (Reboot); verify off-screen scroll behavior as well.
+        for ms in 1..=30u64 {
+            press(&mut app, Key::VolumeDown, 120 + ms * 10);
+            if app.focus_pane() == Pane::Sidebar && app.lit().map(|s| s.stop) == Some(Stop::Hit(Action::Open(Screen::Reboot))) {
+                break;
+            }
+        }
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Reboot))));
+        app.tick(3000);
+        let tb_scroll = app.split.as_ref().unwrap().scroll;
+
+        // Stepping past the bottom of Sidebar crosses cleanly into Detail, and VolumeUp crosses back.
+        press(&mut app, Key::VolumeDown, 3100);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Specs))));
+        assert!(app.light_on(Pane::Sidebar, tb_scroll).is_none());
+        assert!(app.light(app.top().1).is_some());
+
+        press(&mut app, Key::VolumeUp, 3200);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Reboot))));
+
+        // Navigate back up to Settings in Sidebar and activate it with Power.
+        for ms in 1..=20u64 {
+            press(&mut app, Key::VolumeUp, 3200 + ms * 10);
+            if lit(&mut app, &f, &i) == Some(Stop::Hit(Action::Open(Screen::Settings))) {
+                break;
+            }
+        }
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Settings))));
+        assert!(app.key(Key::Power, 4000).is_empty());
+        assert_eq!(app.screen(), Screen::About, "power triggers on key_up");
+        app.key_up(Key::Power, 4020);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.sidebar_active(), Some(Screen::Settings));
+        assert_eq!(app.focus_pane(), Pane::Detail);
+
+        // Compose settled Settings, verify first detail control is lit (no Back at root), then enter nested ScreenOff.
+        app.compose(&mut out, &f, &i, "12:00", 6000);
+        let first_detail = lit(&mut app, &f, &i);
+        assert!(first_detail.is_some() && first_detail != Some(Stop::Back));
+        for ms in 1..=20u64 {
+            press(&mut app, Key::VolumeDown, 6000 + ms * 10);
+            if lit(&mut app, &f, &i) == Some(Stop::Hit(Action::Open(Screen::ScreenOff))) {
+                break;
+            }
+        }
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::ScreenOff))));
+        press(&mut app, Key::Power, 6300);
+        assert_eq!(app.screen(), Screen::ScreenOff);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+        app.compose(&mut out, &f, &i, "12:00", 8000);
+        assert!(app.frame(&f, &i).back);
+
+        // Nested detail page keeps focus scoped inside Detail, including Stop::Back.
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::ScreenOff(0))));
+        press(&mut app, Key::VolumeUp, 8100);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Back));
+        assert_eq!(app.focus_pane(), Pane::Detail);
+
+        // Key::Back from nested page pops to Settings in Detail; a second Key::Back returns focus to Sidebar.
+        app.key(Key::Back, 8200);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::ScreenOff))));
+        app.compose(&mut out, &f, &i, "12:00", 8250);
+
+        app.key(Key::Back, 8300);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Settings))));
+
+        // Opening Search from Sidebar with Power and closing via Key::Back returns focus to Sidebar.
+        for ms in 1..=20u64 {
+            press(&mut app, Key::VolumeUp, 8300 + ms * 10);
+            if lit(&mut app, &f, &i) == Some(Stop::Hit(Action::Open(Screen::Search))) {
+                break;
+            }
+        }
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Search))));
+        press(&mut app, Key::Power, 8600);
+        assert_eq!(app.screen(), Screen::Search);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+        app.compose(&mut out, &f, &i, "12:00", 8650);
+        app.key(Key::Back, 8700);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        app.compose(&mut out, &f, &i, "12:00", 8750);
+        assert!(app.light_on(Pane::Sidebar, 0.0).is_some());
+
+        // On a shorter landscape panel where Reboot falls below the viewport,
+        // stepping down Sidebar scrolls Reboot cleanly into view.
+        let mut short = App::new(Screen::Home, TW, 1400, TPPD);
+        let mut short_out = Canvas::new(TW, 1400);
+        short.compose(&mut short_out, &f, &i, "12:00", 0);
+        for ms in 1..=30u64 {
+            press(&mut short, Key::VolumeDown, ms * 10);
+            if short.focus_pane() == Pane::Sidebar && short.lit().map(|s| s.stop) == Some(Stop::Hit(Action::Open(Screen::Reboot))) {
+                break;
+            }
+        }
+        short.tick(3000);
+        assert_eq!(lit(&mut short, &f, &i), Some(Stop::Hit(Action::Open(Screen::Reboot))));
+        let reboot = short.lit().unwrap();
+        let scroll = short.split.as_ref().unwrap().scroll;
+        assert!(scroll > 0.0, "short split sidebar scrolled to reveal Reboot");
+        assert!(short.shows_on(Pane::Sidebar, &reboot, scroll), "Reboot shown in sidebar viewport");
+    }
+
+    #[test]
+    fn tablet_touchscreen_missing_and_empty_detail_pane_keys() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, TW, TH, TPPD);
+        let mut out = Canvas::new(TW, TH);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+
+        // Without a touchscreen, Sidebar starts lit immediately.
+        app.touchscreen_missing();
+        assert!(app.keys);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Search))));
+        assert!(app.light_on(Pane::Sidebar, 0.0).is_some());
+
+        // Holding Power on a Sidebar row strengthens the focus light and acts on release.
+        press(&mut app, Key::VolumeDown, 100);
+        let about_spot = lit(&mut app, &f, &i);
+        assert_eq!(about_spot, Some(Stop::Hit(Action::Open(Screen::About))));
+        app.key(Key::Power, 200);
+        app.tick(200 + CHORD_MS);
+        assert_eq!(app.light_on(Pane::Sidebar, 0.0).map(|l| l.3.a), Some(LIGHT_HELD_ALPHA));
+        app.key_up(Key::Power, 400);
+        assert_eq!(app.screen(), Screen::About);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+
+        // Switching to Restore (with 0 backups -> 0 focusable detail stops) never traps keys.
+        app.key(Key::Back, 450);
+        for ms in 1..=20u64 {
+            press(&mut app, Key::VolumeDown, 450 + ms * 10);
+            if lit(&mut app, &f, &i) == Some(Stop::Hit(Action::Open(Screen::Restore))) {
+                break;
+            }
+        }
+        press(&mut app, Key::Power, 700);
+        assert_eq!(app.screen(), Screen::Restore);
+        app.compose(&mut out, &f, &i, "12:00", 2000);
+        assert!(app.spots().expect("rendered").is_empty());
+
+        // VolumeDown crosses directly from empty Restore back to Sidebar.
+        press(&mut app, Key::VolumeDown, 2100);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+
+        // Touching the empty Detail pane clears keys and sets focus_pane = Detail;
+        // pressing VolumeDown afterward falls back immediately to Sidebar rather than lighting nothing.
+        let sw = crate::theme::sidebar_width(TW, TPPD) as f32;
+        app.touch(Touch::Down(sw + 100.0, 200.0), &f, 2200);
+        app.touch(Touch::Up, &f, 2210);
+        assert!(!app.keys);
+        assert_eq!(app.focus_pane(), Pane::Detail);
+        press(&mut app, Key::VolumeDown, 2300);
+        assert!(app.keys);
+        assert_eq!(app.focus_pane(), Pane::Sidebar);
+        assert!(app.lit().is_some());
+    }
+
+    #[test]
+    fn tablet_entering_split_view_from_decrypt_slides_fullscreen_page_off() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Decrypt, TW, TH, TPPD);
+        app.set_screen_corners(65.0);
+        let mut out = Canvas::new(TW, TH);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+        let decrypt = shot(&out);
+
+        let skip = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Skip).unwrap().rect.centre();
+        app.touch(Touch::Down(skip.0, skip.1), &f, 1000);
+        app.touch(Touch::Up, &f, 1020);
+        assert!(app.split_active());
+        assert!(app.split.as_ref().unwrap().turn.is_some());
+        assert_eq!(app.deadline(1020), Some(0));
+
+        app.compose(&mut out, &f, &i, "12:00", 1000);
+        app.compose(&mut out, &f, &i, "12:00", 1060);
+        let mid = shot(&out);
+        app.compose(&mut out, &f, &i, "12:00", 3000);
+        let settled = shot(&out);
+        {
+            let sp = app.split.as_ref().unwrap();
+            assert!(sp.turn.is_none());
+            assert!(sp.behind.is_none());
+        }
+
+        let (x, _) = Spring::new(0, -1000.0, 0.0, BACK_PERIOD).at(60);
+        let front = ((1.0 + x / 1000.0) * TW as f32).round() as u32;
+        let at = |c: &Canvas, x: u32, y: u32| c.data[((y * TW + x) * 4) as usize];
+        assert!(at(&mid, 5, TH / 2) < at(&settled, 5, TH / 2), "split view is dimmed under sliding decrypt page");
+        assert_eq!(at(&mid, front + 5, TH / 2), at(&decrypt, 5, TH / 2), "outgoing decrypt edge slides cleanly");
+        assert!(at(&mid, front + 5, TH - 3) < at(&decrypt, 5, TH - 3), "rounded fullscreen corner reveals dimmed split view behind");
+    }
+
+    #[test]
+    fn threshold_tablet_splits_and_phone_landscape_stays_single_pane() {
+        let min_tablet = App::new(Screen::Home, 1680, 1040, 2.0);
+        assert!(min_tablet.split_active());
+        assert_eq!(min_tablet.screen(), Screen::About);
+
+        let phone_landscape = App::new(Screen::Home, 2400, 1080, 3.0);
+        assert!(!phone_landscape.split_active());
+        assert_eq!(phone_landscape.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn cancellable_install_cancels_on_sidebar_switch() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, TW, TH, TPPD);
+        let mut out = Canvas::new(TW, TH);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+
+        app.open_from_sidebar(Screen::Install, 100);
+        app.push(Screen::Installing);
+        app.state.install = Install::Waiting;
+
+        let fx = app.open_from_sidebar(Screen::Settings, 200);
+        assert_eq!(fx, vec![Effect::Cancel]);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert!(matches!(app.state.install, Install::Ending));
     }
 }

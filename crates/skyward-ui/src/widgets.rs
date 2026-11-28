@@ -1642,7 +1642,8 @@ const ROUND_MARK_STROKE: f32 = 1.7;
 fn draw_active_pill(c: &mut Canvas, t: &Theme, card_x: f32, row_y: f32, card_w: f32, row_h: f32) {
     let m = &t.m;
     let alpha = if t.dark { 52 } else { 28 };
-    c.fill_round_rect(card_x + m.dp(4.0), row_y + m.dp(3.0), card_w - m.dp(8.0), row_h - m.dp(6.0), m.dp(16.0), t.pal.accent.with_alpha(alpha));
+    let r = (m.card_radius - m.dp(4.0)).max(0.0);
+    c.fill_round_rect(card_x + m.dp(4.0), row_y + m.dp(3.0), card_w - m.dp(8.0), row_h - m.dp(6.0), r, t.pal.accent.with_alpha(alpha));
 }
 
 /// A flat settings card holding `rows`.

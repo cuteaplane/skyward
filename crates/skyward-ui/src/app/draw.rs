@@ -197,8 +197,8 @@ impl App {
             self.charge_art = Some(charge::Art::new(f, &t.m, lang, battery).expect("the screens' face takes the charging screen's weight"));
         }
         let since = self.charging.as_ref().map_or(now, |c| c.since);
-        let dither = match &mut self.tablet {
-            Some(tb) => tb
+        let dither = match &mut self.split {
+            Some(sp) => sp
                 .charge_dither
                 .get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize)),
             None => {
@@ -233,18 +233,17 @@ impl App {
             self.morph = None;
             self.compose_sidebar(f, info, now);
             let mut detail = self
-                .tablet
+                .split
                 .as_mut()
-                .map(|tb| std::mem::replace(&mut tb.detail_canvas, Canvas::new(0, 0)))
-                .expect("tablet active in split view");
+                .map(|sp| std::mem::replace(&mut sp.detail_canvas, Canvas::new(0, 0)))
+                .expect("split view active");
             self.compose_detail(&mut detail, f, info, now);
-            let sidebar_w = self.tablet.as_ref().expect("tablet active in split view").sidebar_w;
-            out.blit_at(&self.tablet.as_ref().expect("tablet active in split view").canvas, 0, 0);
-            out.blit_at(&detail, sidebar_w, 0);
-            self.tablet.as_mut().expect("tablet active in split view").detail_canvas = detail;
-
+            {
+                let sp = self.split.as_mut().expect("split view active");
+                sp.compose_split(out, &detail, self.corners, now);
+                sp.detail_canvas = detail;
+            }
             let full_t = self.full_theme();
-
             self.draw_back_cue(out, &full_t, now);
             widgets::status_bar(out, &full_t, f, &self.bar(clock, info), full_t.pal.status);
             if let Some((text, _)) = &self.toast {

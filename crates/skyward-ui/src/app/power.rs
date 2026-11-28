@@ -119,6 +119,9 @@ impl App {
         self.morph = None;
         self.row_press = None;
         self.row_art = None;
+        if let Some(sp) = &mut self.split {
+            sp.stop_motion();
+        }
         self.end_turn();
     }
 
@@ -128,6 +131,7 @@ impl App {
             self.backdrop = Some(turn.left);
             self.dirty = true;
         }
+        self.end_split_transitions();
     }
 }
 
@@ -543,11 +547,11 @@ mod tests {
         assert!(app.display_on(), "an image waiting for its partition does");
         app.tick(20 + 520);
         assert_eq!(app.deadline(20 + 520), Some(20 + DIMS));
-        app.state.install = Install::Flashing { partition: "dtbo", stage: None };
+        app.state.install = Install::Flashing { partition: "dtbo".into(), stage: None };
         press(&mut app, Key::Power, 500);
         app.install(Event::Progress(Stage::Flashing { done: 1, total: 2 }), 510);
         assert!(!app.display_on(), "progress does not");
-        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo", slots: vec![Slot::A] }), 520);
+        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo".into(), slots: vec![Slot::A] }), 520);
         assert!(app.display_on(), "the end does");
     }
 

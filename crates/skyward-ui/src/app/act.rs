@@ -23,22 +23,18 @@ impl App {
             }
             Action::OpenData => return self.open_data(),
             Action::Skip => {
-                if self.split_active() {
-                    self.leave(true);
-                    if self.stack.len() > 2 {
-                        self.stack.pop();
-                    } else {
-                        *self.top_mut() = (Screen::About, 0.0, Focus::Unset);
-                    }
-                    self.settle_page();
-                    self.refresh();
-                } else if self.stack.len() > 1 {
+                if self.stack.len() > self.min_stack() {
                     self.leave(true);
                     self.stack.pop();
                     self.settle_page();
                     self.refresh();
+                } else if self.split_active() {
+                    self.leave(true);
+                    *self.top_mut() = (Screen::About, 0.0, Focus::Unset);
+                    self.settle_page();
+                    self.refresh();
                 } else {
-                    if self.tablet.is_none() {
+                    if self.split.is_none() {
                         self.leave(true);
                     }
                     self.go_home();
